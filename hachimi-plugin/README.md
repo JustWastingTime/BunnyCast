@@ -47,8 +47,10 @@ If it's running, the plugin also keeps the OBS overlay in step with the game.
   players show a coloured stripe and team tag on the standings, and a ring in
   the team colour on the tracker. **Reset (tournament over)** clears everything
   (click twice).
-- **Game UI:** Hide/show game UI presses Hachimi's own hide-UI key, so Hachimi's
-  **Hide ingame UI hotkey** setting must be on.
+- **Game UI:** **Hide game UI during races** hides the game's UI when the gates
+  open and shows it again once everyone has finished (for the win/lose scene).
+  **Hide/show now** toggles it by hand. Both press Hachimi's own hide-UI key, so
+  Hachimi's **Hide ingame UI hotkey** setting must be on.
 
 **Highlights:** the race file already knows what happens next. A white "!" pops
 up over a runner who will gain 3+ places in the next 6 seconds, or 2+ places

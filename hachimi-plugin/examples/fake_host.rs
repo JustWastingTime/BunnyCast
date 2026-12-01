@@ -353,7 +353,7 @@ fn main() {
     println!("menu (after Size +): {:?}", draw_menu(None));
     draw_menu(None);
     std::thread::sleep(Duration::from_millis(400));
-    draw_menu(Some("Hide/show game UI"));
+    draw_menu(Some("Hide/show now"));
 
     // teams window: add two teams, rename one, put players in them
     println!("menu players line: {:?}", draw_menu(None).iter().filter(|l| l.contains("Players") || l.contains("Teams")).collect::<Vec<_>>());

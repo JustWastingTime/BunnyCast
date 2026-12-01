@@ -621,6 +621,7 @@ fn worker() {
             was_in_race = in_race;
             let running = RUNNING.load(Ordering::Acquire);
             let t = f32::from_bits(CLOCK_BITS.load(Ordering::Acquire));
+            auto_hide_ui(in_race, running, t);
 
             // the BunnyCast app is optional: only for the OBS browser source
             let (connected, sync) = BUNNY.lock().map(|b| (b.connected, b.clock_sync)).unwrap_or((false, true));
@@ -809,8 +810,10 @@ extern "C" fn sec_teams(ui: *mut c_void, _: *mut c_void) {
 
 extern "C" fn sec_gameui(ui: *mut c_void, _: *mut c_void) {
     let _ = catch_unwind(|| unsafe {
-        if button(ui, "Hide/show game UI") {
+        toggle(ui, "Hide game UI during races", |s| s.auto_hide_ui, |s, v| s.auto_hide_ui = v);
+        if small_button(ui, "Hide/show now") {
             toggle_game_ui();
+            AUTO_HIDDEN.store(false, Ordering::Release);
         }
         if !HIDE_UI_READY.load(Ordering::Acquire) {
             small(ui, "Turn on Hachimi's");
@@ -1156,23 +1159,30 @@ fn hide_ui_hotkey() -> (bool, u32) {
 }
 
 #[cfg(not(windows))]
-fn toggle_game_ui() {
+fn toggle_game_ui() -> bool {
     let (enabled, _) = hide_ui_hotkey();
-    notify(if enabled { "game UI toggled (test build)" } else { "Turn on \"Hide in-game UI hotkey\" in Hachimi's settings first" });
+    if enabled {
+        UI_HIDDEN.fetch_xor(true, Ordering::AcqRel);
+        log("game UI toggled (test build)");
+    } else {
+        notify("Turn on \"Hide in-game UI hotkey\" in Hachimi's settings first");
+    }
+    enabled
 }
 
 #[cfg(windows)]
-fn toggle_game_ui() {
+fn toggle_game_ui() -> bool {
     let (enabled, key) = hide_ui_hotkey();
     if !enabled {
         notify("Turn on \"Hide ingame UI hotkey\" in Hachimi's settings, or use Danger Zone > Toggle game UI");
-        return;
+        return false;
     }
     let hwnd = game_window();
     if hwnd == 0 {
         notify("BunnyCast: game window not found");
-        return;
+        return false;
     }
+    UI_HIDDEN.fetch_xor(true, Ordering::AcqRel);
     unsafe {
         let scan = MapVirtualKeyW(key, 0) as isize;
         const WM_KEYDOWN: u32 = 0x0100;
@@ -1180,4 +1190,44 @@ fn toggle_game_ui() {
         PostMessageW(hwnd, WM_KEYDOWN, key as usize, 1 | (scan << 16));
         PostMessageW(hwnd, WM_KEYUP, key as usize, 1 | (scan << 16) | (1 << 30) | (1 << 31));
     }
+    true
 }
+
+/// Whether the game UI is hidden by our key presses (Hachimi's hide is a toggle).
+static UI_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// This race's auto-hide is over (shown again at the finish); cleared when the race leaves.
+static AUTO_HIDE_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Auto hide: hide the game UI when the gates open, show it again once everyone
+/// has finished (for the win/lose scene), or when the race leaves the screen.
+fn auto_hide_ui(in_race: bool, running: bool, t: f32) {
+    let s = store::settings();
+    let hidden = UI_HIDDEN.load(Ordering::Acquire);
+    if !in_race {
+        AUTO_HIDE_DONE.store(false, Ordering::Release);
+        if hidden && AUTO_HIDDEN.swap(false, Ordering::AcqRel) {
+            toggle_game_ui();
+        }
+        return;
+    }
+    let last_finish = store::CURRENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|l| file_matches(l, t))
+        .map(|l| l.race.runners.iter().map(|r| r.finish_time).filter(|f| f.is_finite()).fold(0.0f32, f32::max));
+    let finished = last_finish.is_some_and(|f| f > 0.0 && t >= f + 0.5);
+    if hidden && AUTO_HIDDEN.load(Ordering::Acquire) && finished {
+        AUTO_HIDDEN.store(false, Ordering::Release);
+        AUTO_HIDE_DONE.store(true, Ordering::Release);
+        toggle_game_ui();
+        return;
+    }
+    if s.auto_hide_ui && !hidden && !AUTO_HIDE_DONE.load(Ordering::Acquire) && running && t > 0.3 && !finished && HIDE_UI_READY.load(Ordering::Acquire) {
+        if toggle_game_ui() {
+            AUTO_HIDDEN.store(true, Ordering::Release);
+        }
+    }
+}
+/// The UI is hidden because auto hide did it (so auto hide may show it again).
+static AUTO_HIDDEN: AtomicBool = AtomicBool::new(false);

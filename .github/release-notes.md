@@ -5,6 +5,6 @@
 3. Optional: turn on **Hide in-game UI hotkey** in Hachimi's settings so BunnyCast can hide the game UI during races.
 4. Start the game. BunnyCast is in Hachimi's menu.
 
-Needs Hachimi-Edge and the horseACT plugin (BunnyCast reads its race files). See the [README](https://github.com/JustWastingTime/BunnyOverlay#readme) for everything else.
+Needs Hachimi-Edge and the horseACT plugin (BunnyCast reads its race files). See the [README](https://github.com/JustWastingTime/BunnyCast#readme) for everything else.
 
 With default settings BunnyCast adds no hooks. The optional **Skip ult animations** setting is off by default and is the only part that hooks the game.

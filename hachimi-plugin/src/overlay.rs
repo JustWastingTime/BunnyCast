@@ -80,6 +80,8 @@ pub struct Overlay {
 /// How long a ▲/▼ stays up after a position change, and how long it fades.
 const MOVE_SHOW: f32 = 2.5;
 const MOVE_FADE: f32 = 0.6;
+/// Race seconds after the gates open before ▲/▼ start (the break reshuffles everyone).
+const SETTLE_T: f32 = 5.0;
 
 pub static OVERLAY: Mutex<Option<Overlay>> = Mutex::new(None);
 
@@ -185,7 +187,8 @@ pub fn draw_race(ctx: &egui::Context, size: Vec2, race: &crate::race::Race, key:
     }
 
     // position changes: only while racing, shown briefly after each change
-    if o.phase == "running" {
+    // (not during the break: the field sorts itself out from gate order first)
+    if o.phase == "running" && t >= SETTLE_T {
         for r in &o.ranking {
             if r.finished {
                 o.moves.remove(&r.id);

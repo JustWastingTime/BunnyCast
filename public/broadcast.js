@@ -29,14 +29,17 @@
   }
   // position changes: only while racing, shown for a moment after each change
   const MOVE_SHOW = 2500;
+  const SETTLE_T = 5; // race seconds after the gates open before arrows start
   const lastRank = new Map();
   const moves = new Map(); // id -> { net, at }
   function trackMoves(e) {
     const now = performance.now();
-    if (e.phase !== 'running') moves.clear();
+    // not during the break: the field sorts itself out from gate order first
+    const settled = e.phase === 'running' && (e.clock ?? 0) >= SETTLE_T;
+    if (!settled) moves.clear();
     for (const r of e.ranking) {
       const prev = lastRank.get(r.id);
-      if (e.phase === 'running' && !r.finished && prev != null && prev !== r.rank) {
+      if (settled && !r.finished && prev != null && prev !== r.rank) {
         const m = moves.get(r.id);
         const net = (m && now - m.at < MOVE_SHOW ? m.net : 0) + (prev - r.rank);
         moves.set(r.id, { net, at: now });

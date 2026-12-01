@@ -53,6 +53,13 @@ If it's running, the plugin also keeps the OBS overlay in step with the game.
   Hachimi's **Hide ingame UI hotkey** setting must be on. After each ult
   cut-in, BunnyCast quickly shows and re-hides the UI (a split-second flicker),
   because a cut-in with the UI hidden leaves the skill popups small and centred.
+- **Skip ult animations** (off by default): stops ult cut-ins from playing, so
+  the race just carries on with the skill banner. **This is the only option that
+  hooks the game.** It hooks `RaceSkillCutInReserveCreator.AddCutInInfo` (the
+  same idea honse-tracker uses; our own code) and changes what the game does, so
+  use it at your own risk. Nothing is hooked until you turn it on. Turning it off
+  lets every ult play again; the hook itself stays until the game closes. If
+  another mod already skips cut-ins, leave this off.
 
 **Highlights:** the race file already knows what happens next. A white "!" pops
 up over a runner who will gain 3+ places in the next 6 seconds, or 2+ places
@@ -71,15 +78,17 @@ example career races if you turned those off.
 
 ## What it does NOT do
 
-- **No hooks.** It never uses Hachimi's interceptor and patches no game code.
-- It doesn't write game memory or call any game methods. It reads a few fields
-  (`RaceManager` → `_horseManager` → `_reader` → `_curTime`) on the game's main
-  thread through Hachimi's plugin API.
+- **No hooks** with default settings. It only uses Hachimi's interceptor if you
+  turn on **Skip ult animations** (see above).
+- It doesn't write game memory. It reads a few fields (`RaceManager` →
+  `_horseManager` → `_reader` → `_curTime`) and calls one read-only getter
+  (`RaceManagerReplayBase.IsPlayingCutIn`, the same one Hachimi uses for its race
+  slider) on the game's main thread through Hachimi's plugin API.
 - It sends nothing to the game's servers. The only network use is
   `127.0.0.1:5310`, to the BunnyCast app when it's running.
 
-It still runs inside the game like any Hachimi plugin. It adds no hooks, but it
-is not zero contact with the game.
+It still runs inside the game like any Hachimi plugin. With default settings it
+adds no hooks, but it is not zero contact with the game.
 
 ## Build from source
 

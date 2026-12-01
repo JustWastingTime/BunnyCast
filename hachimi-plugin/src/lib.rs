@@ -16,6 +16,7 @@
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+mod cutin_skip;
 mod http;
 pub mod overlay;
 pub mod race;
@@ -78,6 +79,11 @@ struct Api {
     ui_collapsing_header: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, bool, Option<UiCb>, *mut c_void) -> bool>,
     ui_colored_label: Option<unsafe extern "C" fn(*mut c_void, u8, u8, u8, u8, *const c_char) -> bool>,
     ui_add_space: Option<unsafe extern "C" fn(*mut c_void, f32) -> bool>,
+    // only used by the optional ult skip (off by default)
+    hachimi_instance: Option<unsafe extern "C" fn() -> *const c_void>,
+    get_interceptor: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+    interceptor_hook: Option<unsafe extern "C" fn(*const c_void, *mut c_void, *mut c_void) -> *mut c_void>,
+    interceptor_unhook: Option<unsafe extern "C" fn(*const c_void, *mut c_void) -> *mut c_void>,
 }
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
@@ -108,6 +114,36 @@ pub(crate) fn log(msg: &str) {
         let m = cstr(msg);
         unsafe { f(3, t.as_ptr(), m.as_ptr()) };
     }
+}
+
+pub(crate) fn notify_pub(msg: &str) {
+    notify(msg)
+}
+
+fn interceptor() -> Option<*const c_void> {
+    let a = api();
+    let i = unsafe { (a.get_interceptor?)((a.hachimi_instance?)()) };
+    (!i.is_null()).then_some(i)
+}
+/// Hooks `orig` with `hook`, returning the trampoline (null on failure).
+pub(crate) fn interceptor_hook_fn() -> Option<impl Fn(*mut c_void, *mut c_void) -> *mut c_void> {
+    let (i, f) = (interceptor()?, api().interceptor_hook?);
+    Some(move |orig, hook| unsafe { f(i, orig, hook) })
+}
+pub(crate) fn interceptor_unhook_fn() -> Option<impl Fn(*mut c_void) -> *mut c_void> {
+    let (i, f) = (interceptor()?, api().interceptor_unhook?);
+    Some(move |hook| unsafe { f(i, hook) })
+}
+/// The code address of a method (MethodInfo starts with it).
+pub(crate) unsafe fn method_code(class: *mut c_void, name: &str, args: i32) -> Option<*mut c_void> {
+    let get: unsafe extern "C" fn(*mut c_void, *const c_char, i32) -> *mut c_void = sym("il2cpp_class_get_method_from_name")?;
+    let n = cstr(name);
+    let m = get(class, n.as_ptr(), args);
+    if m.is_null() {
+        return None;
+    }
+    let code = *(m as *const *mut c_void);
+    (!code.is_null()).then_some(code)
 }
 
 fn notify(msg: &str) {
@@ -155,6 +191,10 @@ pub extern "C" fn hachimi_init_v3(get_api: GetApiFn, version: i32) -> InitResult
             ui_collapsing_header: resolve(get_api, "gui_ui_collapsing_header"),
             ui_colored_label: resolve(get_api, "gui_ui_colored_label"),
             ui_add_space: resolve(get_api, "gui_ui_add_space"),
+            hachimi_instance: resolve(get_api, "hachimi_instance"),
+            get_interceptor: resolve(get_api, "hachimi_get_interceptor"),
+            interceptor_hook: resolve(get_api, "interceptor_hook"),
+            interceptor_unhook: resolve(get_api, "interceptor_unhook"),
         };
         let _ = API.set(a);
         let a = api();
@@ -205,7 +245,11 @@ pub extern "C" fn hachimi_init_v3(get_api: GetApiFn, version: i32) -> InitResult
     });
     match ok {
         Ok(true) => {
-            log("BunnyCast plugin loaded (no hooks)");
+            log(if store::settings().skip_cutins {
+                "BunnyCast plugin loaded (ult skip is ON: hooks the cut-in queue once the game is up)"
+            } else {
+                "BunnyCast plugin loaded (no hooks)"
+            });
             InitResult::Ok
         }
         _ => InitResult::Error,
@@ -364,7 +408,7 @@ unsafe fn sym<T: Copy>(name: &str) -> Option<T> {
     }
 }
 
-unsafe fn find_class(image: &str, ns: &str, name: &str) -> *mut c_void {
+pub(crate) unsafe fn find_class(image: &str, ns: &str, name: &str) -> *mut c_void {
     let a = api();
     let (Some(gi), Some(gc)) = (a.get_assembly_image, a.get_class) else { return null_mut() };
     let img = gi(cstr(image).as_ptr());
@@ -499,6 +543,7 @@ unsafe fn is_alive(r: &Race, obj: *mut c_void) -> bool {
 /// Runs on the game's main thread (scheduled by the worker). Read-only.
 unsafe fn sample_inner() {
     SAMPLES_RUN.fetch_add(1, Ordering::AcqRel);
+    cutin_skip::sync();
     // the game may not have loaded its race classes yet: try again for a while
     let r = match RACE.get() {
         Some(r) => r,
@@ -870,6 +915,22 @@ extern "C" fn sec_gameui(ui: *mut c_void, _: *mut c_void) {
             small(ui, "Turn on Hachimi's");
             small(ui, "\"Hide ingame UI hotkey\" first");
         }
+        toggle(ui, "Skip ult animations", |s| s.skip_cutins, |s, v| s.skip_cutins = v);
+        let s = store::settings();
+        if s.skip_cutins {
+            warn(ui, "Hooks the game: it changes what");
+            warn(ui, "the game does. Off = no hooks.");
+            if cutin_skip::failed() {
+                warn(ui, "Couldn't hook (see Hachimi's log).");
+            } else if cutin_skip::installed() {
+                small(ui, &format!("Skipped this session: {}", cutin_skip::skipped()));
+            } else {
+                small(ui, "Turns on once the game is up.");
+            }
+        } else if cutin_skip::installed() {
+            small(ui, "Off (hook stays until the game");
+            small(ui, "closes, but lets every ult play)");
+        }
     });
 }
 
@@ -1029,6 +1090,9 @@ unsafe fn separator(ui: *mut c_void) {
     if let Some(f) = api().ui_separator {
         f(ui);
     }
+}
+unsafe fn warn(ui: *mut c_void, text: &str) {
+    colored(ui, egui::Color32::from_rgb(0xff, 0xb0, 0x4a), text);
 }
 unsafe fn colored(ui: *mut c_void, c: egui::Color32, text: &str) {
     match api().ui_colored_label {

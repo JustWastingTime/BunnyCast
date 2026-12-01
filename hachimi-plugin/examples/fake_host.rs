@@ -66,6 +66,7 @@ unsafe extern "C" fn get_class(_i: *const c_void, _ns: *const c_char, n: *const 
         "RaceSimulateReader" => class(READER),
         "Object" => class(UNITY_OBJECT),
         "RaceManagerReplayBase" => class(REPLAY_BASE),
+        "RaceSkillCutInReserveCreator" => class(CUTIN_CREATOR),
         _ => null_mut(),
     }
 }
@@ -97,6 +98,45 @@ unsafe extern "C" fn object_get_class(o: *mut c_void) -> *mut c_void {
 }
 const RACE_MANAGER_SUBCLASS: usize = 5;
 const REPLAY_BASE: usize = 6;
+const CUTIN_CREATOR: usize = 7;
+// the game's AddCutInInfo overloads: count how many cut-ins really got queued
+static QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+extern "C" fn game_add4(_t: *mut c_void, _h: *mut c_void, _c: i32, skill: i32, time: f32, _m: *mut c_void) {
+    assert_eq!((skill, time), (100101, 12.5));
+    QUEUED.fetch_add(1, Ordering::AcqRel);
+}
+extern "C" fn game_add5(_t: *mut c_void, _h: *mut c_void, _c: i32, skill: i32, _n: *mut c_void, time: f32, _m: *mut c_void) {
+    assert_eq!((skill, time), (100102, 20.0));
+    QUEUED.fetch_add(1, Ordering::AcqRel);
+}
+static ADD4_METHOD: [extern "C" fn(*mut c_void, *mut c_void, i32, i32, f32, *mut c_void); 1] = [game_add4];
+static ADD5_METHOD: [extern "C" fn(*mut c_void, *mut c_void, i32, i32, *mut c_void, f32, *mut c_void); 1] = [game_add5];
+// installed hooks: (original, hook)
+static HOOKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+unsafe extern "C" fn hachimi_instance() -> *const c_void {
+    7 as _
+}
+unsafe extern "C" fn get_interceptor(h: *const c_void) -> *const c_void {
+    assert_eq!(h as usize, 7);
+    8 as _
+}
+unsafe extern "C" fn interceptor_hook(i: *const c_void, orig: *mut c_void, hook: *mut c_void) -> *mut c_void {
+    assert_eq!(i as usize, 8);
+    HOOKS.lock().unwrap().push((orig as usize, hook as usize));
+    orig // the "trampoline" just calls the original
+}
+unsafe extern "C" fn interceptor_unhook(_i: *const c_void, _hook: *mut c_void) -> *mut c_void {
+    null_mut()
+}
+/// what the game would do when a unique skill fires: call AddCutInInfo (through any hook)
+fn game_queues_cutins() {
+    let hooks = HOOKS.lock().unwrap().clone();
+    let find = |orig: usize| hooks.iter().find(|h| h.0 == orig).map(|h| h.1).unwrap_or(orig);
+    let a4: extern "C" fn(*mut c_void, *mut c_void, i32, i32, f32, *mut c_void) = unsafe { std::mem::transmute(find(ADD4_METHOD[0] as usize)) };
+    let a5: extern "C" fn(*mut c_void, *mut c_void, i32, i32, *mut c_void, f32, *mut c_void) = unsafe { std::mem::transmute(find(ADD5_METHOD[0] as usize)) };
+    a4(null_mut(), null_mut(), 2, 100101, 12.5, null_mut());
+    a5(null_mut(), null_mut(), 3, 100102, null_mut(), 20.0, null_mut());
+}
 // a skill cut-in is playing (read through the game's IsPlayingCutIn getter)
 static CUTIN_FAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 unsafe extern "C" fn is_playing_cutin(this: *mut c_void, _m: *mut c_void) -> bool {
@@ -108,6 +148,10 @@ static CUTIN_METHOD: [unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool; 1]
 unsafe extern "C" fn get_method_from_name(k: *mut c_void, n: *const c_char, args: c_int) -> *mut c_void {
     if k == class(REPLAY_BASE) && s(n) == "get_IsPlayingCutIn" && args == 0 {
         CUTIN_METHOD.as_ptr() as *mut c_void
+    } else if k == class(CUTIN_CREATOR) && s(n) == "AddCutInInfo" && args == 4 {
+        ADD4_METHOD.as_ptr() as *mut c_void
+    } else if k == class(CUTIN_CREATOR) && s(n) == "AddCutInInfo" && args == 5 {
+        ADD5_METHOD.as_ptr() as *mut c_void
     } else {
         null_mut()
     }
@@ -207,7 +251,11 @@ unsafe extern "C" fn btn(_ui: *mut c_void, t: *const c_char) -> bool {
 }
 unsafe extern "C" fn checkbox(_ui: *mut c_void, t: *const c_char, v: *mut bool) -> bool {
     DRAWN.lock().unwrap().push(format!("[{}] {}", if *v { "x" } else { " " }, s(t)));
-    false
+    let hit = CLICK.lock().unwrap().as_deref() == Some(s(t).as_str());
+    if hit {
+        *v = !*v;
+    }
+    hit
 }
 unsafe extern "C" fn horizontal(ui: *mut c_void, cb: Option<extern "C" fn(*mut c_void, *mut c_void)>, ud: *mut c_void) -> bool {
     cb.unwrap()(ui, ud);
@@ -309,6 +357,10 @@ extern "C" fn get_api(name: *const c_char) -> *mut c_void {
         "gui_ui_checkbox" => checkbox as _,
         "gui_ui_horizontal" => horizontal as _,
         "hachimi_get_base_dir" => base_dir as _,
+        "hachimi_instance" => hachimi_instance as _,
+        "hachimi_get_interceptor" => get_interceptor as _,
+        "interceptor_hook" => interceptor_hook as _,
+        "interceptor_unhook" => interceptor_unhook as _,
         "gui_new_window_id" => new_window_id as _,
         "gui_show_window" => show_window as _,
         "gui_close_window" => close_window as _,
@@ -370,6 +422,21 @@ fn main() {
     std::thread::sleep(Duration::from_millis(400)); // let the post land
 
     // pause in game for 1.5s
+    // ult skip: off by default, so nothing is hooked and cut-ins queue as normal
+    assert!(HOOKS.lock().unwrap().is_empty(), "hooked while the ult skip is off");
+    game_queues_cutins();
+    assert_eq!(QUEUED.load(Ordering::Acquire), 2);
+    println!("menu (ult skip on): {:?}", draw_menu(Some("Skip ult animations")).iter().filter(|l| l.contains("ult") || l.contains("Hooks") || l.contains("game")).collect::<Vec<_>>());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(HOOKS.lock().unwrap().len(), 2, "both AddCutInInfo overloads hooked");
+    game_queues_cutins();
+    assert_eq!(QUEUED.load(Ordering::Acquire), 2, "cut-ins were skipped");
+    println!("menu (ult skip working): {:?}", draw_menu(None).iter().filter(|l| l.contains("Skip") || l.contains("Skipped")).collect::<Vec<_>>());
+    draw_menu(Some("Skip ult animations"));
+    std::thread::sleep(Duration::from_millis(100));
+    game_queues_cutins();
+    assert_eq!(QUEUED.load(Ordering::Acquire), 4, "turned off: cut-ins pass through the hook");
+    println!("menu (ult skip off again): {:?}", draw_menu(None).iter().filter(|l| l.contains("Skip") || l.contains("Off") || l.contains("closes")).collect::<Vec<_>>());
     println!("SCENE ult cut-in");
     CUTIN_FAKE.store(true, Ordering::Release);
     std::thread::sleep(Duration::from_millis(700));

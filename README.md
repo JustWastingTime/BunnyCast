@@ -24,10 +24,13 @@ Features:
 
 - The BunnyCast app **never touches the game**. It runs a small web server on
   your own PC (`127.0.0.1:5310`) and only reads race files.
-- The Hachimi plugin runs inside the game like any Hachimi plugin, but **adds no
-  hooks of its own**, writes no game memory, calls no game methods and sends
-  nothing to the game's servers. It reads the race clock through Hachimi's
-  plugin API. Details are in [`hachimi-plugin/README.md`](hachimi-plugin/README.md).
+- The Hachimi plugin runs inside the game like any Hachimi plugin. With default
+  settings it **adds no hooks of its own**, writes no game memory and sends
+  nothing to the game's servers. It reads the race clock (and whether an ult
+  cut-in is playing) through Hachimi's plugin API.
+- The one exception is the optional **Skip ult animations** setting, off by
+  default, which hooks the game's cut-in queue. It's marked with a warning in
+  the menu. Details are in [`hachimi-plugin/README.md`](hachimi-plugin/README.md).
 
 ## In-game overlay (Hachimi-Edge)
 

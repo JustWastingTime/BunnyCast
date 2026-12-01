@@ -41,6 +41,8 @@ pub struct Settings {
     pub players_first: bool,
     /// hide the game's UI while a race runs (via Hachimi's hide-UI key)
     pub auto_hide_ui: bool,
+    /// skip ult cut-ins (the only option that hooks the game; off by default)
+    pub skip_cutins: bool,
     pub right: bool,
     pub standings_y: u32, // percent: 0 top, 50 middle, 100 bottom
     pub scale: u32,   // percent
@@ -67,6 +69,7 @@ impl Default for Settings {
             style: true,
             players_first: false,
             auto_hide_ui: true,
+            skip_cutins: false,
             right: false,
             standings_y: 50,
             scale: 100,
@@ -102,6 +105,7 @@ pub fn load_settings(hachimi_dir: Option<&Path>) {
         s.style = b("style", s.style);
         s.players_first = b("playersFirst", s.players_first);
         s.auto_hide_ui = b("autoHideUi", s.auto_hide_ui);
+        s.skip_cutins = b("skipCutins", s.skip_cutins);
         s.right = v["side"].as_str() == Some("right");
         s.standings_y = v["standingsY"].as_u64().unwrap_or(50).min(100) as u32;
         s.scale = v["scale"].as_u64().unwrap_or(100).clamp(50, 200) as u32;
@@ -156,6 +160,7 @@ fn save_settings() {
         "style": s.style,
         "playersFirst": s.players_first,
         "autoHideUi": s.auto_hide_ui,
+        "skipCutins": s.skip_cutins,
         "side": if s.right { "right" } else { "left" },
         "standingsY": s.standings_y,
         "scale": s.scale,

@@ -1,0 +1,1119 @@
+//! BunnyCast for Hachimi-Edge.
+//!
+//! Puts simple BunnyCast controls in the Hachimi menu and tells BunnyCast (on
+//! this PC, http://127.0.0.1:5310) the game's race clock, so the overlay starts
+//! at the gate and stays in sync on its own.
+//!
+//! This plugin installs NO hooks. It never calls Hachimi's interceptor. It only:
+//!   * draws a section in Hachimi's own menu (Hachimi's GUI API),
+//!   * reads three fields once in a while on the game's main thread, using the
+//!     same race objects Hachimi's own race playback slider reads
+//!     (RaceManager -> _horseManager -> _reader -> _curTime),
+//!   * talks to BunnyCast over localhost from its own background thread,
+//!   * for "Hide game UI", presses Hachimi's own hide-UI key for you.
+//! It never writes game memory, never calls game methods, and sends nothing
+//! to the game's servers.
+
+#![allow(non_snake_case, clippy::missing_safety_doc)]
+
+mod http;
+pub mod overlay;
+pub mod race;
+pub mod store;
+#[cfg(windows)]
+mod render_d3d;
+
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::panic::catch_unwind;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------------------
+// Hachimi plugin API (v3: functions looked up by name)
+// ---------------------------------------------------------------------------
+
+type GetApiFn = extern "C" fn(name: *const c_char) -> *mut c_void;
+type UiCb = extern "C" fn(ui: *mut c_void, userdata: *mut c_void);
+type VoidCb = unsafe extern "C" fn(userdata: *mut c_void);
+type PresentCb = unsafe extern "C" fn(swapchain: *mut c_void, userdata: *mut c_void);
+
+#[repr(i32)]
+pub enum InitResult {
+    Error = 0,
+    Ok = 1,
+}
+
+#[allow(dead_code)]
+struct Api {
+    log: Option<unsafe extern "C" fn(i32, *const c_char, *const c_char)>,
+    get_assembly_image: Option<unsafe extern "C" fn(*const c_char) -> *const c_void>,
+    get_class: Option<unsafe extern "C" fn(*const c_void, *const c_char, *const c_char) -> *mut c_void>,
+    get_field_from_name: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void>,
+    get_field_value: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void)>,
+    get_static_field_value: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    resolve_symbol: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+    get_main_thread: Option<unsafe extern "C" fn() -> *mut c_void>,
+    schedule_on_thread: Option<unsafe extern "C" fn(*mut c_void, unsafe extern "C" fn())>,
+    register_menu_section: Option<unsafe extern "C" fn(Option<UiCb>, *mut c_void) -> bool>,
+    register_on_game_initialized: Option<unsafe extern "C" fn(Option<VoidCb>, *mut c_void) -> bool>,
+    show_notification: Option<unsafe extern "C" fn(*const c_char) -> bool>,
+    ui_heading: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> bool>,
+    ui_label: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> bool>,
+    ui_small: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> bool>,
+    ui_separator: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+    ui_button: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> bool>,
+    ui_small_button: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> bool>,
+    ui_checkbox: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut bool) -> bool>,
+    ui_horizontal: Option<unsafe extern "C" fn(*mut c_void, Option<UiCb>, *mut c_void) -> bool>,
+    get_base_dir: Option<unsafe extern "C" fn() -> *const c_char>,
+    register_present_callback: Option<unsafe extern "C" fn(Option<PresentCb>, *mut c_void) -> bool>,
+    ui_text_edit: Option<unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> bool>,
+    new_window_id: Option<unsafe extern "C" fn() -> i32>,
+    show_window: Option<unsafe extern "C" fn(i32, *const c_char, Option<UiCb>, Option<UiCb>, *mut c_void) -> bool>,
+    close_window: Option<unsafe extern "C" fn(i32)>,
+    ui_scroll_area: Option<unsafe extern "C" fn(*mut c_void, *const c_char, bool, bool, f32, f32, Option<UiCb>, *mut c_void) -> bool>,
+    ui_combo_menu: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut i32, *const *const c_char, usize, *mut c_char, usize) -> bool>,
+    ui_collapsing_header: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, bool, Option<UiCb>, *mut c_void) -> bool>,
+    ui_colored_label: Option<unsafe extern "C" fn(*mut c_void, u8, u8, u8, u8, *const c_char) -> bool>,
+    ui_add_space: Option<unsafe extern "C" fn(*mut c_void, f32) -> bool>,
+}
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
+
+static API: OnceLock<Api> = OnceLock::new();
+
+fn api() -> &'static Api {
+    API.get().expect("api")
+}
+
+fn resolve<T: Copy>(get: GetApiFn, name: &str) -> Option<T> {
+    let c = CString::new(name).ok()?;
+    let p = get(c.as_ptr());
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute_copy(&p) })
+    }
+}
+
+fn cstr(s: &str) -> CString {
+    CString::new(s.replace('\0', "")).unwrap_or_default()
+}
+
+pub(crate) fn log(msg: &str) {
+    if let Some(f) = API.get().and_then(|a| a.log) {
+        let t = cstr("bunnycast");
+        let m = cstr(msg);
+        unsafe { f(3, t.as_ptr(), m.as_ptr()) };
+    }
+}
+
+fn notify(msg: &str) {
+    if let Some(f) = API.get().and_then(|a| a.show_notification) {
+        let m = cstr(msg);
+        unsafe { f(m.as_ptr()) };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hachimi_init_v3(get_api: GetApiFn, version: i32) -> InitResult {
+    if version < 3 {
+        return InitResult::Error;
+    }
+    let ok = catch_unwind(|| {
+        let a = Api {
+            log: resolve(get_api, "log"),
+            get_assembly_image: resolve(get_api, "il2cpp_get_assembly_image"),
+            get_class: resolve(get_api, "il2cpp_get_class"),
+            get_field_from_name: resolve(get_api, "il2cpp_get_field_from_name"),
+            get_field_value: resolve(get_api, "il2cpp_get_field_value"),
+            get_static_field_value: resolve(get_api, "il2cpp_get_static_field_value"),
+            resolve_symbol: resolve(get_api, "il2cpp_resolve_symbol"),
+            get_main_thread: resolve(get_api, "il2cpp_get_main_thread"),
+            schedule_on_thread: resolve(get_api, "il2cpp_schedule_on_thread"),
+            register_menu_section: resolve(get_api, "gui_register_menu_section"),
+            register_on_game_initialized: resolve(get_api, "hachimi_register_on_game_initialized"),
+            show_notification: resolve(get_api, "gui_show_notification"),
+            ui_heading: resolve(get_api, "gui_ui_heading"),
+            ui_label: resolve(get_api, "gui_ui_label"),
+            ui_small: resolve(get_api, "gui_ui_small"),
+            ui_separator: resolve(get_api, "gui_ui_separator"),
+            ui_button: resolve(get_api, "gui_ui_button"),
+            ui_small_button: resolve(get_api, "gui_ui_small_button"),
+            ui_checkbox: resolve(get_api, "gui_ui_checkbox"),
+            ui_horizontal: resolve(get_api, "gui_ui_horizontal"),
+            get_base_dir: resolve(get_api, "hachimi_get_base_dir"),
+            register_present_callback: resolve(get_api, "hachimi_register_present_callback"),
+            ui_text_edit: resolve(get_api, "gui_ui_text_edit_singleline"),
+            new_window_id: resolve(get_api, "gui_new_window_id"),
+            show_window: resolve(get_api, "gui_show_window"),
+            close_window: resolve(get_api, "gui_close_window"),
+            ui_scroll_area: resolve(get_api, "gui_ui_scroll_area"),
+            ui_combo_menu: resolve(get_api, "gui_ui_combo_menu"),
+            ui_collapsing_header: resolve(get_api, "gui_ui_collapsing_header"),
+            ui_colored_label: resolve(get_api, "gui_ui_colored_label"),
+            ui_add_space: resolve(get_api, "gui_ui_add_space"),
+        };
+        let _ = API.set(a);
+        let a = api();
+
+        let Some(reg) = a.register_menu_section else {
+            log("This Hachimi build has no plugin menu sections; BunnyCast needs a newer Hachimi-Edge");
+            return false;
+        };
+        unsafe { reg(Some(menu_section), null_mut()) };
+
+        // in-game overlay: drawn from Hachimi's own per-frame callback (not a hook)
+        #[cfg(windows)]
+        match a.register_present_callback {
+            Some(f) if unsafe { f(Some(render_d3d::on_present), null_mut()) } => {}
+            _ => log("This Hachimi build has no present callback; in-game overlay off"),
+        }
+
+        match a.register_on_game_initialized {
+            Some(f) => unsafe {
+                f(Some(on_game_initialized), null_mut());
+                // just in case the callback never comes
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(90));
+                    GAME_READY.store(true, Ordering::Release);
+                });
+            },
+            // older builds: assume the game is up after a while
+            None => {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(30));
+                    GAME_READY.store(true, Ordering::Release);
+                });
+            }
+        }
+
+        let dir = a.get_base_dir.map(|f| unsafe { f() }).filter(|p| !p.is_null()).map(|p| std::path::PathBuf::from(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()));
+        let _ = HACHIMI_DIR.set(dir.clone());
+        store::load_settings(dir.as_deref());
+        let _ = std::thread::Builder::new().name("bunnycast-files".into()).spawn(move || store::watch(dir));
+        let _ = START.get_or_init(Instant::now);
+
+        std::thread::Builder::new()
+            .name("bunnycast".into())
+            .spawn(worker)
+            .is_ok()
+    });
+    match ok {
+        Ok(true) => {
+            log("BunnyCast plugin loaded (no hooks)");
+            InitResult::Ok
+        }
+        _ => InitResult::Error,
+    }
+}
+
+unsafe extern "C" fn on_game_initialized(_: *mut c_void) {
+    GAME_READY.store(true, Ordering::Release);
+}
+
+// ---------------------------------------------------------------------------
+// Shared state
+// ---------------------------------------------------------------------------
+
+static GAME_READY: AtomicBool = AtomicBool::new(false);
+/// A main-thread sample is queued and has not run yet.
+static SAMPLE_PENDING: AtomicBool = AtomicBool::new(false);
+static IN_RACE: AtomicBool = AtomicBool::new(false);
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Hachimi's "Hide ingame UI hotkey" setting is on (checked every few seconds).
+static HIDE_UI_READY: AtomicBool = AtomicBool::new(false);
+static CLOCK_BITS: AtomicU32 = AtomicU32::new(0);
+static PREV_CLOCK_BITS: AtomicU32 = AtomicU32::new(0);
+/// When the last sample ran (ms since START).
+static SAMPLED_MS: AtomicU64 = AtomicU64::new(0);
+/// Race objects could not be found in this game version.
+static SYNC_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+/// Why the clock reads what it reads (shown in the menu, for troubleshooting).
+static CLOCK_STATE: AtomicU32 = AtomicU32::new(0);
+static START: OnceLock<Instant> = OnceLock::new();
+/// When the current race appeared on screen.
+static RACE_SEEN_AT: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
+static HACHIMI_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+
+fn ms_now() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn clock_state_text() -> &'static str {
+    match CLOCK_STATE.load(Ordering::Acquire) {
+        0 => "waiting for the game",
+        1 => "no race on screen",
+        2 => "race scene closing",
+        3 => "race loading",
+        4 => "not a replayed race",
+        5 => "race loading",
+        6 => "ok",
+        _ => "unavailable on this game version",
+    }
+}
+
+#[derive(Clone, Default)]
+struct Bunny {
+    connected: bool,
+    clock_sync: bool,
+}
+static BUNNY: Mutex<Bunny> = Mutex::new(Bunny { connected: false, clock_sync: true });
+
+/// Everything the renderer needs for one frame, or None when nothing should show.
+pub struct Plan {
+    pub race: std::sync::Arc<race::Race>,
+    pub key: String,
+    pub t: f32,
+    pub running: bool,
+    pub age: f32,
+    pub settings: store::Settings,
+}
+
+/// Is the loaded race file the race that's on screen?
+fn file_matches(l: &store::Loaded, t: f32) -> bool {
+    if t > l.race.duration + 5.0 {
+        return false; // the game's race runs longer than the file: not this race
+    }
+    match *RACE_SEEN_AT.lock().unwrap() {
+        // horseACT writes the file in the lobby, shortly before the race
+        Some(seen) => l.modified + Duration::from_secs(30 * 60) >= seen,
+        None => true,
+    }
+}
+
+/// For tests: would the overlay draw right now?
+pub fn overlay_ready() -> bool {
+    draw_plan().is_some()
+}
+
+pub fn draw_plan() -> Option<Plan> {
+    let settings = store::settings();
+    if !settings.enabled || !IN_RACE.load(Ordering::Acquire) {
+        return None;
+    }
+    let l = store::CURRENT.lock().unwrap().clone()?;
+    let t = f32::from_bits(CLOCK_BITS.load(Ordering::Acquire));
+    if !file_matches(&l, t) {
+        return None;
+    }
+    let age = ms_now().saturating_sub(SAMPLED_MS.load(Ordering::Acquire)) as f32 / 1000.0;
+    Some(Plan {
+        key: format!("{}|{:?}", l.file, l.modified),
+        race: l.race,
+        t,
+        running: RUNNING.load(Ordering::Acquire) && age < 0.5,
+        age,
+        settings,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Reading the race clock (main thread, read-only)
+// ---------------------------------------------------------------------------
+
+struct Il2cpp {
+    object_get_class: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    class_is_assignable_from: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool,
+    class_get_fields: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> *mut c_void,
+    class_get_parent: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    class_from_type: unsafe extern "C" fn(*const c_void) -> *mut c_void,
+    field_get_flags: unsafe extern "C" fn(*mut c_void) -> c_int,
+    field_get_type: unsafe extern "C" fn(*mut c_void) -> *const c_void,
+}
+
+struct Race {
+    il: Il2cpp,
+    race_manager: *mut c_void,
+    replay_manager: *mut c_void,
+    f_instance: *mut c_void,     // static RaceManager field (singleton)
+    f_horse_manager: *mut c_void, // RaceManager._horseManager
+    f_reader: *mut c_void,        // RaceHorseManagerReplay._reader
+    f_cur_time: *mut c_void,      // RaceSimulateReader._curTime
+    f_cached_ptr: *mut c_void,    // UnityEngine.Object.m_CachedPtr (0 = destroyed)
+}
+unsafe impl Send for Race {}
+unsafe impl Sync for Race {}
+
+static RACE: OnceLock<Option<Race>> = OnceLock::new();
+
+unsafe fn sym<T: Copy>(name: &str) -> Option<T> {
+    let f = api().resolve_symbol?;
+    let c = cstr(name);
+    let p = f(c.as_ptr());
+    if p.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute_copy(&p))
+    }
+}
+
+unsafe fn find_class(image: &str, ns: &str, name: &str) -> *mut c_void {
+    let a = api();
+    let (Some(gi), Some(gc)) = (a.get_assembly_image, a.get_class) else { return null_mut() };
+    let img = gi(cstr(image).as_ptr());
+    if img.is_null() {
+        return null_mut();
+    }
+    gc(img, cstr(ns).as_ptr(), cstr(name).as_ptr())
+}
+
+unsafe fn find_field(class: *mut c_void, name: &str) -> *mut c_void {
+    match (class.is_null(), api().get_field_from_name) {
+        (false, Some(f)) => f(class, cstr(name).as_ptr()),
+        _ => null_mut(),
+    }
+}
+
+const FIELD_ATTRIBUTE_STATIC: c_int = 0x10;
+
+/// The static field that holds the RaceManager singleton: a static field of
+/// type RaceManager on RaceManager or one of its base classes. Reading it never creates anything,
+/// unlike calling get_Instance.
+unsafe fn find_instance_field(il: &Il2cpp, race_manager: *mut c_void) -> *mut c_void {
+    let mut class = race_manager;
+    for _ in 0..6 {
+        if class.is_null() {
+            break;
+        }
+        let mut iter: *mut c_void = null_mut();
+        loop {
+            let field = (il.class_get_fields)(class, &mut iter);
+            if field.is_null() {
+                break;
+            }
+            if (il.field_get_flags)(field) & FIELD_ATTRIBUTE_STATIC == 0 {
+                continue;
+            }
+            let ty = (il.field_get_type)(field);
+            if ty.is_null() {
+                continue;
+            }
+            if (il.class_from_type)(ty) == race_manager {
+                return field;
+            }
+        }
+        class = (il.class_get_parent)(class);
+    }
+    null_mut()
+}
+
+unsafe fn init_race() -> Option<Race> {
+    let il = Il2cpp {
+        object_get_class: sym("il2cpp_object_get_class")?,
+        class_is_assignable_from: sym("il2cpp_class_is_assignable_from")?,
+        class_get_fields: sym("il2cpp_class_get_fields")?,
+        class_get_parent: sym("il2cpp_class_get_parent")?,
+        class_from_type: sym("il2cpp_class_from_type")?,
+        field_get_flags: sym("il2cpp_field_get_flags")?,
+        field_get_type: sym("il2cpp_field_get_type")?,
+    };
+    let race_manager = find_class("umamusume.dll", "Gallop", "RaceManager");
+    let replay_manager = find_class("umamusume.dll", "Gallop", "RaceHorseManagerReplay");
+    let reader = find_class("umamusume.dll", "Gallop", "RaceSimulateReader");
+    let unity_object = find_class("UnityEngine.CoreModule.dll", "UnityEngine", "Object");
+    if race_manager.is_null() || replay_manager.is_null() || reader.is_null() {
+        log("RaceManager classes not found");
+        return None;
+    }
+    let r = Race {
+        f_instance: find_instance_field(&il, race_manager),
+        f_horse_manager: find_field(race_manager, "_horseManager"),
+        f_reader: find_field(replay_manager, "_reader"),
+        f_cur_time: find_field(reader, "_curTime"),
+        f_cached_ptr: find_field(unity_object, "m_CachedPtr"),
+        il,
+        race_manager,
+        replay_manager,
+    };
+    if r.f_instance.is_null() || r.f_horse_manager.is_null() || r.f_reader.is_null() || r.f_cur_time.is_null() {
+        log(&format!(
+            "race clock fields not found (instance={} horseManager={} reader={} curTime={})",
+            !r.f_instance.is_null(),
+            !r.f_horse_manager.is_null(),
+            !r.f_reader.is_null(),
+            !r.f_cur_time.is_null()
+        ));
+        return None;
+    }
+    log("race clock found");
+    Some(r)
+}
+
+unsafe fn read_obj(obj: *mut c_void, field: *mut c_void) -> *mut c_void {
+    let mut out: *mut c_void = null_mut();
+    if let Some(f) = api().get_field_value {
+        f(obj, field, &mut out as *mut _ as *mut c_void);
+    }
+    out
+}
+
+unsafe fn is_alive(r: &Race, obj: *mut c_void) -> bool {
+    if r.f_cached_ptr.is_null() {
+        return true;
+    }
+    !read_obj(obj, r.f_cached_ptr).is_null()
+}
+
+/// Runs on the game's main thread (scheduled by the worker). Read-only.
+unsafe fn sample_inner() {
+    let race = RACE.get_or_init(|| init_race());
+    let Some(r) = race else {
+        SYNC_UNAVAILABLE.store(true, Ordering::Release);
+        CLOCK_STATE.store(99, Ordering::Release);
+        IN_RACE.store(false, Ordering::Release);
+        return;
+    };
+    let mut state = 1;
+    let mut t = 0f32;
+    let mut rm: *mut c_void = null_mut();
+    if let Some(f) = api().get_static_field_value {
+        f(r.f_instance, &mut rm as *mut _ as *mut c_void);
+    }
+    // the instance can be a subclass of RaceManager (e.g. the replay manager)
+    if !rm.is_null() && (r.il.class_is_assignable_from)(r.race_manager, (r.il.object_get_class)(rm)) {
+        state = 2;
+        if is_alive(r, rm) {
+            state = 3;
+            let hm = read_obj(rm, r.f_horse_manager);
+            if !hm.is_null() {
+                state = 4;
+                if (r.il.class_is_assignable_from)(r.replay_manager, (r.il.object_get_class)(hm)) {
+                    state = 5;
+                    let reader = read_obj(hm, r.f_reader);
+                    if !reader.is_null() {
+                        if let Some(f) = api().get_field_value {
+                            f(reader, r.f_cur_time, &mut t as *mut f32 as *mut c_void);
+                        }
+                        if t.is_finite() && t >= 0.0 {
+                            state = 6;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let prev_state = CLOCK_STATE.swap(state, Ordering::AcqRel);
+    if prev_state != state {
+        log(&format!("race clock: {}", clock_state_text()));
+    }
+    let in_race = state == 6;
+    let prev = f32::from_bits(PREV_CLOCK_BITS.swap(t.to_bits(), Ordering::AcqRel));
+    RUNNING.store(in_race && t > prev + 0.0005, Ordering::Release);
+    CLOCK_BITS.store(if in_race { t.to_bits() } else { 0 }, Ordering::Release);
+    SAMPLED_MS.store(ms_now(), Ordering::Release);
+    IN_RACE.store(in_race, Ordering::Release);
+}
+
+unsafe extern "C" fn sample_on_main_thread() {
+    let _ = catch_unwind(|| unsafe { sample_inner() });
+    SAMPLE_PENDING.store(false, Ordering::Release);
+}
+
+/// Registers this thread with the game's runtime (il2cpp_thread_attach).
+/// Hachimi's schedule call builds a managed object; doing that from a thread
+/// the runtime doesn't know about can crash the game when the garbage
+/// collector runs (e.g. during a scene change). Returns false if it can't.
+fn attach_worker_thread() -> bool {
+    thread_local!(static ATTACHED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+    ATTACHED.with(|a| {
+        if let Some(v) = a.get() {
+            return v;
+        }
+        let ok = unsafe {
+            let domain_get: Option<unsafe extern "C" fn() -> *mut c_void> = sym("il2cpp_domain_get");
+            let attach: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void> = sym("il2cpp_thread_attach");
+            match (domain_get, attach) {
+                (Some(dg), Some(at)) => {
+                    let d = dg();
+                    !d.is_null() && !at(d).is_null()
+                }
+                _ => false,
+            }
+        };
+        log(if ok { "worker thread attached to the game runtime" } else { "could not attach worker thread; race clock off" });
+        a.set(Some(ok));
+        ok
+    })
+}
+
+fn request_sample() {
+    if !attach_worker_thread() {
+        SYNC_UNAVAILABLE.store(true, Ordering::Release);
+        CLOCK_STATE.store(99, Ordering::Release);
+        return;
+    }
+    if SAMPLE_PENDING.load(Ordering::Acquire) {
+        return; // main thread busy (loading screen etc.): don't pile up
+    }
+    let a = api();
+    let (Some(main), Some(sched)) = (a.get_main_thread, a.schedule_on_thread) else { return };
+    unsafe {
+        let th = main();
+        if th.is_null() {
+            return;
+        }
+        SAMPLE_PENDING.store(true, Ordering::Release);
+        sched(th, sample_on_main_thread);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background worker: samples the clock, and tells the BunnyCast app (if it's
+// running, for the OBS overlay) where the race is
+// ---------------------------------------------------------------------------
+
+fn worker() {
+    let mut pending_since: Option<Instant> = None;
+    let mut was_running = false;
+    let mut was_in_race = false;
+    let mut last_poll = Instant::now() - Duration::from_secs(10);
+    let mut last_cfg = Instant::now() - Duration::from_secs(10);
+    let mut pushed_roster = 0u64;
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if GAME_READY.load(Ordering::Acquire) && !SYNC_UNAVAILABLE.load(Ordering::Acquire) {
+                if SAMPLE_PENDING.load(Ordering::Acquire) {
+                    // recover if a scheduled sample was dropped
+                    let since = *pending_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(3) {
+                        SAMPLE_PENDING.store(false, Ordering::Release);
+                    }
+                } else {
+                    pending_since = None;
+                }
+                request_sample();
+            }
+            if last_cfg.elapsed() > Duration::from_secs(2) {
+                last_cfg = Instant::now();
+                HIDE_UI_READY.store(hide_ui_hotkey().0, Ordering::Release);
+            }
+            let in_race = IN_RACE.load(Ordering::Acquire);
+            if in_race && !was_in_race {
+                *RACE_SEEN_AT.lock().unwrap() = Some(std::time::SystemTime::now());
+                log("race on screen");
+            }
+            was_in_race = in_race;
+            let running = RUNNING.load(Ordering::Acquire);
+            let t = f32::from_bits(CLOCK_BITS.load(Ordering::Acquire));
+
+            // the BunnyCast app is optional: only for the OBS browser source
+            let (connected, sync) = BUNNY.lock().map(|b| (b.connected, b.clock_sync)).unwrap_or((false, true));
+            let send_clock = connected && sync && in_race && (running || was_running);
+            if send_clock || last_poll.elapsed() > Duration::from_secs(3) {
+                last_poll = Instant::now();
+                let body = if send_clock { format!("{{\"t\":{t:.3},\"running\":{running}}}") } else { "{}".into() };
+                let res = http::post("/api/clock", &body);
+                if let Ok(mut b) = BUNNY.lock() {
+                    if res.is_ok() && !b.connected {
+                        log("BunnyCast app connected (OBS overlay will follow the game)");
+                    }
+                    b.connected = res.is_ok();
+                    if let Ok(r) = &res {
+                        b.clock_sync = http::json_bool(r, "clockSync").unwrap_or(true);
+                    }
+                }
+            }
+            was_running = running;
+
+            // keep the OBS overlay's notes the same as the player list here
+            let ver = store::ROSTER_VERSION.load(Ordering::Acquire);
+            if connected && ver != pushed_roster {
+                let labels: serde_json::Map<String, serde_json::Value> = store::settings()
+                    .labels
+                    .iter()
+                    .filter(|(_, v)| !v.trim().is_empty())
+                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.trim().to_string())))
+                    .collect();
+                let body = serde_json::json!({ "labels": labels, "teams": store::settings().teams }).to_string();
+                if http::post("/api/settings", &body).is_ok() {
+                    pushed_roster = ver;
+                }
+            } else if !connected {
+                pushed_roster = 0;
+            }
+        }));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Menu section (drawn by Hachimi's menu)
+// ---------------------------------------------------------------------------
+
+unsafe fn label(ui: *mut c_void, text: &str) {
+    if let Some(f) = api().ui_label {
+        f(ui, cstr(text).as_ptr());
+    }
+}
+unsafe fn small(ui: *mut c_void, text: &str) {
+    if let Some(f) = api().ui_small.or(api().ui_label) {
+        f(ui, cstr(text).as_ptr());
+    }
+}
+unsafe fn button(ui: *mut c_void, text: &str) -> bool {
+    api().ui_button.map(|f| f(ui, cstr(text).as_ptr())).unwrap_or(false)
+}
+unsafe fn small_button(ui: *mut c_void, text: &str) -> bool {
+    api().ui_small_button.or(api().ui_button).map(|f| f(ui, cstr(text).as_ptr())).unwrap_or(false)
+}
+unsafe fn checkbox(ui: *mut c_void, text: &str, v: &mut bool) -> bool {
+    api().ui_checkbox.map(|f| f(ui, cstr(text).as_ptr(), v)).unwrap_or(false)
+}
+unsafe fn row(ui: *mut c_void, cb: UiCb) {
+    match api().ui_horizontal {
+        Some(f) => {
+            f(ui, Some(cb), null_mut());
+        }
+        None => cb(ui, null_mut()),
+    }
+}
+
+extern "C" fn menu_section(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe { draw_menu(ui) });
+}
+
+/// Keep menu lines short: Hachimi stretches wrapped lines across the menu.
+fn short(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        s.to_string()
+    } else {
+        let tail: String = s.chars().skip(n - (max - 1)).collect();
+        format!("…{tail}")
+    }
+}
+
+unsafe fn draw_menu(ui: *mut c_void) {
+    let a = api();
+    if let Some(f) = a.ui_heading {
+        f(ui, cstr("BunnyCast").as_ptr());
+    }
+    let loaded = store::CURRENT.lock().unwrap().clone();
+    let in_race = IN_RACE.load(Ordering::Acquire);
+    let t = f32::from_bits(CLOCK_BITS.load(Ordering::Acquire));
+    match &loaded {
+        Some(l) => {
+            label(ui, &short(&l.race.name, 30));
+            small(ui, &short(&l.file, 36));
+            if in_race && !file_matches(l, t) {
+                small(ui, "This race has no new race file");
+            }
+        }
+        None => {
+            let err = store::LAST_ERROR.lock().unwrap().clone();
+            label(ui, "No race file yet");
+            small(ui, &short(if err.is_empty() { "horseACT saves one in the lobby" } else { &err }, 40));
+        }
+    }
+    if in_race {
+        small(ui, &format!("Race clock {:.1}s{}", t, if RUNNING.load(Ordering::Acquire) { " · running" } else { "" }));
+    } else {
+        small(ui, &format!("Race clock: {}", clock_state_text()));
+    }
+
+    let mut on = store::settings().enabled;
+    if checkbox(ui, "Show overlay in game", &mut on) {
+        store::update_settings(|x| x.enabled = on);
+    }
+    row(ui, row_parts);
+    row(ui, row_size);
+    row(ui, row_opacity);
+    let st = store::settings();
+    let in_team = st.labels.iter().filter(|(_, v)| !v.trim().is_empty()).count();
+    small(ui, &format!("Players: {} saved, {in_team} in {} teams", st.labels.len(), st.teams.len()));
+    if button(ui, "Teams...") {
+        open_players_window();
+    }
+    if button(ui, "Hide/show game UI") {
+        toggle_game_ui();
+    }
+    if !HIDE_UI_READY.load(Ordering::Acquire) {
+        small(ui, "Needs Hachimi setting: Hide ingame UI hotkey");
+        small(ui, "(or Danger Zone > Toggle game UI)");
+    }
+    let connected = BUNNY.lock().map(|b| b.connected).unwrap_or(false);
+    small(ui, if connected { "OBS app: connected, follows the game" } else { "OBS app: off (only for OBS browser source)" });
+    if let Some(f) = a.ui_separator {
+        f(ui);
+    }
+}
+
+extern "C" fn row_parts(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let s = store::settings();
+        let (mut a, mut b, mut c) = (s.standings, s.tracker, s.right);
+        if checkbox(ui, "Standings", &mut a) {
+            store::update_settings(|x| x.standings = a);
+        }
+        if checkbox(ui, "Tracker", &mut b) {
+            store::update_settings(|x| x.tracker = b);
+        }
+        if checkbox(ui, "Right side", &mut c) {
+            store::update_settings(|x| x.right = c);
+        }
+        let mut g = s.gaps;
+        if checkbox(ui, "Gaps", &mut g) {
+            store::update_settings(|x| x.gaps = g);
+        }
+    });
+}
+
+extern "C" fn row_size(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let s = store::settings();
+        small(ui, &format!("Size {}%", s.scale));
+        if small_button(ui, "-") {
+            store::update_settings(|x| x.scale = x.scale.saturating_sub(10).max(50));
+        }
+        if small_button(ui, "+") {
+            store::update_settings(|x| x.scale = (x.scale + 10).min(200));
+        }
+        small(ui, &format!("  Height {}%", s.standings_y));
+        if small_button(ui, "Up") {
+            store::update_settings(|x| x.standings_y = x.standings_y.saturating_sub(10));
+        }
+        if small_button(ui, "Down") {
+            store::update_settings(|x| x.standings_y = (x.standings_y + 10).min(100));
+        }
+    });
+}
+
+extern "C" fn row_opacity(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let s = store::settings();
+        small(ui, &format!("Opacity {}%", s.opacity));
+        if small_button(ui, "- ") {
+            store::update_settings(|x| x.opacity = x.opacity.saturating_sub(10).max(20));
+        }
+        if small_button(ui, "+ ") {
+            store::update_settings(|x| x.opacity = (x.opacity + 10).min(100));
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Player notes window: every player seen in a race, with a note per player
+// ---------------------------------------------------------------------------
+
+static PLAYERS_WINDOW: Mutex<Option<i32>> = Mutex::new(None);
+/// Text buffers for the note boxes. Leaked on purpose: Hachimi keys each box by
+/// its buffer's address, so a buffer must never move or be reused.
+static NOTE_BUFFERS: Mutex<Vec<(String, u64, usize)>> = Mutex::new(Vec::new());
+static NOTE_GENERATION: AtomicU64 = AtomicU64::new(1);
+static RESET_ARMED: Mutex<Option<Instant>> = Mutex::new(None);
+const NOTE_LEN: usize = 64;
+
+fn note_buffer(player: &str, note: &str) -> *mut c_char {
+    let generation = NOTE_GENERATION.load(Ordering::Acquire);
+    let mut bufs = NOTE_BUFFERS.lock().unwrap();
+    if let Some((_, _, p)) = bufs.iter().find(|(k, g, _)| k == player && *g == generation) {
+        return *p as *mut c_char;
+    }
+    let b: &'static mut [u8; NOTE_LEN] = Box::leak(Box::new([0u8; NOTE_LEN]));
+    let src = note.as_bytes();
+    let n = src.len().min(NOTE_LEN - 1);
+    b[..n].copy_from_slice(&src[..n]);
+    let p = b.as_mut_ptr() as usize;
+    bufs.push((player.to_string(), generation, p));
+    p as *mut c_char
+}
+
+fn open_players_window() {
+    let a = api();
+    let (Some(new_id), Some(show)) = (a.new_window_id, a.show_window) else {
+        notify("This Hachimi build can't open plugin windows");
+        return;
+    };
+    let mut w = PLAYERS_WINDOW.lock().unwrap();
+    if let (Some(id), Some(close)) = (*w, a.close_window) {
+        unsafe { close(id) };
+    }
+    unsafe {
+        let id = new_id();
+        *w = Some(id);
+        show(id, cstr("BunnyCast · teams").as_ptr(), Some(players_contents), Some(players_bottom), null_mut());
+    }
+}
+
+extern "C" fn players_contents(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let st = store::settings();
+        heading(ui, "Teams");
+        small(ui, "Make your tournament's teams, then pick a team for each player.");
+        small(ui, "On the standings: Player [Team 3], with a stripe in the team colour.");
+        for i in 0..st.teams.len() {
+            TEAM_ROW.with(|t| t.set(i));
+            row(ui, team_row);
+        }
+        if button(ui, "+ Add team") {
+            store::add_team();
+            NOTE_GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
+        separator(ui);
+        heading(ui, "Players");
+        if st.labels.is_empty() {
+            small(ui, "No players yet. They're added from each race file.");
+            return;
+        }
+        let in_race = current_players();
+        if !in_race.is_empty() {
+            small(ui, "* = in the current race");
+        }
+        // one section per team, then everyone without a team
+        for i in 0..=st.teams.len() {
+            let (title, count) = if i < st.teams.len() {
+                let n = st.labels.iter().filter(|(_, v)| v.trim() == st.teams[i]).count();
+                (format!("{}  ({n})", st.teams[i]), n)
+            } else {
+                let n = st.labels.iter().filter(|(_, v)| !st.teams.iter().any(|t| t == v.trim())).count();
+                (format!("No team  ({n})"), n)
+            };
+            if count == 0 && i < st.teams.len() {
+                small(ui, &format!("{title}: nobody yet"));
+                continue;
+            }
+            match api().ui_collapsing_header {
+                Some(f) => {
+                    f(ui, cstr(&format!("bc-team-sec-{i}")).as_ptr(), cstr(&title).as_ptr(), true, Some(team_section), i as *mut c_void);
+                }
+                None => {
+                    label(ui, &title);
+                    team_section(ui, i as *mut c_void);
+                }
+            }
+        }
+    });
+}
+
+thread_local! {
+    static TEAM_ROW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROW_PLAYER: std::cell::RefCell<(String, String, bool)> = const { std::cell::RefCell::new((String::new(), String::new(), false)) };
+}
+
+fn current_players() -> Vec<String> {
+    store::CURRENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|l| l.race.runners.iter().map(|r| store::player_key(&r.trainer, &r.name)).collect())
+        .unwrap_or_default()
+}
+
+unsafe fn heading(ui: *mut c_void, text: &str) {
+    if let Some(f) = api().ui_heading.or(api().ui_label) {
+        f(ui, cstr(text).as_ptr());
+    }
+}
+unsafe fn separator(ui: *mut c_void) {
+    if let Some(f) = api().ui_separator {
+        f(ui);
+    }
+}
+unsafe fn colored(ui: *mut c_void, c: egui::Color32, text: &str) {
+    match api().ui_colored_label {
+        Some(f) => {
+            f(ui, c.r(), c.g(), c.b(), 255, cstr(text).as_ptr());
+        }
+        None => label(ui, text),
+    }
+}
+
+/// A team: colour swatch, name box, remove.
+extern "C" fn team_row(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let i = TEAM_ROW.with(|t| t.get());
+        let st = store::settings();
+        let Some(name) = st.teams.get(i) else { return };
+        colored(ui, overlay::TEAM_COLORS[i % overlay::TEAM_COLORS.len()], "■");
+        let buf = note_buffer(&format!("\u{1}team:{i}"), name);
+        if let Some(f) = api().ui_text_edit {
+            if f(ui, buf, NOTE_LEN) {
+                store::rename_team(i, &CStr::from_ptr(buf).to_string_lossy());
+            }
+        }
+        if small_button(ui, "Remove") {
+            store::remove_team(i);
+            NOTE_GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
+    });
+}
+
+/// Everyone in team `i` (i == number of teams: everyone without a team).
+extern "C" fn team_section(ui: *mut c_void, ud: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let i = ud as usize;
+        let st = store::settings();
+        let in_race = current_players();
+        let members: Vec<&(String, String)> = st
+            .labels
+            .iter()
+            .filter(|(_, v)| match st.teams.get(i) {
+                Some(t) => v.trim() == t,
+                None => !st.teams.iter().any(|t| t == v.trim()),
+            })
+            .collect();
+        // players in the current race first
+        let mut rows: Vec<&&(String, String)> = members.iter().filter(|(k, _)| in_race.contains(k)).collect();
+        rows.extend(members.iter().filter(|(k, _)| !in_race.contains(k)));
+        for (player, note) in rows {
+            ROW_PLAYER.with(|r| *r.borrow_mut() = (player.clone(), note.clone(), in_race.contains(player)));
+            row(ui, player_row);
+        }
+    });
+}
+
+/// A player: team picker, then the name.
+extern "C" fn player_row(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let (player, note, here) = ROW_PLAYER.with(|r| r.borrow().clone());
+        let st = store::settings();
+        let current = st.teams.iter().position(|t| t == note.trim());
+        match api().ui_combo_menu {
+            Some(f) => {
+                let names: Vec<CString> = std::iter::once("No team".to_string()).chain(st.teams.iter().cloned()).map(|t| cstr(&t)).collect();
+                let ptrs: Vec<*const c_char> = names.iter().map(|c| c.as_ptr()).collect();
+                let mut sel: i32 = current.map(|i| i as i32 + 1).unwrap_or(0);
+                if f(ui, cstr(&format!("bc-pick-{player}")).as_ptr(), &mut sel, ptrs.as_ptr(), ptrs.len(), null_mut(), 0) {
+                    let team = if sel <= 0 { None } else { st.teams.get(sel as usize - 1).map(String::as_str) };
+                    store::set_team(&player, team);
+                }
+            }
+            None => {
+                // older Hachimi: a button that moves the player to the next team
+                let label_now = current.map(|i| st.teams[i].clone()).unwrap_or_else(|| "No team".into());
+                if small_button(ui, &format!("{label_now} >")) {
+                    let next = match current {
+                        None => st.teams.first(),
+                        Some(i) => st.teams.get(i + 1),
+                    };
+                    store::set_team(&player, next.map(String::as_str));
+                }
+            }
+        }
+        let name = format!("{}{}", if here { "* " } else { "" }, short(&player, 28));
+        match current {
+            Some(i) => colored(ui, overlay::TEAM_COLORS[i % overlay::TEAM_COLORS.len()], &name),
+            None => label(ui, &name),
+        }
+    });
+}
+
+extern "C" fn players_bottom(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let armed = RESET_ARMED.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        if button(ui, if armed { "Click again to clear all players and teams" } else { "Reset (tournament over)" }) {
+            if armed {
+                store::reset_roster();
+                NOTE_GENERATION.fetch_add(1, Ordering::AcqRel);
+                *RESET_ARMED.lock().unwrap() = None;
+                notify("BunnyCast: players and teams cleared");
+            } else {
+                *RESET_ARMED.lock().unwrap() = Some(Instant::now());
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Hide game UI: press Hachimi's own hide-UI key (Hachimi does the hiding)
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+    fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn GetClassNameW(hwnd: isize, buf: *mut u16, len: i32) -> i32;
+    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
+}
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcessId() -> u32;
+}
+
+#[cfg(windows)]
+static FOUND_HWND: Mutex<(isize, bool)> = Mutex::new((0, false));
+
+#[cfg(windows)]
+extern "system" fn enum_cb(hwnd: isize, _: isize) -> i32 {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != GetCurrentProcessId() || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+        let is_unity = String::from_utf16_lossy(&buf[..n]) == "UnityWndClass";
+        if let Ok(mut f) = FOUND_HWND.lock() {
+            if is_unity {
+                *f = (hwnd, true);
+                return 0;
+            }
+            if f.0 == 0 {
+                f.0 = hwnd;
+            }
+        }
+        1
+    }
+}
+
+#[cfg(windows)]
+fn game_window() -> isize {
+    if let Ok(mut f) = FOUND_HWND.lock() {
+        *f = (0, false);
+    }
+    unsafe { EnumWindows(enum_cb, 0) };
+    FOUND_HWND.lock().map(|f| f.0).unwrap_or(0)
+}
+
+/// Reads hachimi/config.json: (hide-UI hotkey enabled, key code).
+fn hide_ui_hotkey() -> (bool, u32) {
+    let mut enabled = false;
+    let mut key = 0x2D; // VK_INSERT, Hachimi's default
+    let base = api().get_base_dir.map(|f| unsafe { f() }).filter(|p| !p.is_null());
+    if let Some(p) = base {
+        let dir = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+        let path = std::path::Path::new(&dir).join("config.json");
+        if let Ok(text) = std::fs::read_to_string(path) {
+            enabled = http::json_bool(&text, "hide_ingame_ui_hotkey").unwrap_or(false);
+            if let Some(k) = http::json_num(&text, "hide_ingame_ui_hotkey_bind") {
+                key = k as u32;
+            }
+        }
+    }
+    (enabled, key)
+}
+
+#[cfg(not(windows))]
+fn toggle_game_ui() {
+    let (enabled, _) = hide_ui_hotkey();
+    notify(if enabled { "game UI toggled (test build)" } else { "Turn on \"Hide in-game UI hotkey\" in Hachimi's settings first" });
+}
+
+#[cfg(windows)]
+fn toggle_game_ui() {
+    let (enabled, key) = hide_ui_hotkey();
+    if !enabled {
+        notify("Turn on \"Hide ingame UI hotkey\" in Hachimi's settings, or use Danger Zone > Toggle game UI");
+        return;
+    }
+    let hwnd = game_window();
+    if hwnd == 0 {
+        notify("BunnyCast: game window not found");
+        return;
+    }
+    unsafe {
+        let scan = MapVirtualKeyW(key, 0) as isize;
+        const WM_KEYDOWN: u32 = 0x0100;
+        const WM_KEYUP: u32 = 0x0101;
+        PostMessageW(hwnd, WM_KEYDOWN, key as usize, 1 | (scan << 16));
+        PostMessageW(hwnd, WM_KEYUP, key as usize, 1 | (scan << 16) | (1 << 30) | (1 << 31));
+    }
+}

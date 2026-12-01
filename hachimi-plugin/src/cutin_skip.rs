@@ -19,9 +19,12 @@ static FAILED: AtomicBool = AtomicBool::new(false);
 static ORIG4: AtomicUsize = AtomicUsize::new(0);
 static ORIG5: AtomicUsize = AtomicUsize::new(0);
 static SKIPPED: AtomicUsize = AtomicUsize::new(0);
+/// Mirror of the setting, so the hook only reads an atomic (no locks, no
+/// allocation, nothing that can panic on the game's thread).
+static ENABLED: AtomicBool = AtomicBool::new(false);
 
 fn skipping() -> bool {
-    let on = crate::store::settings().skip_cutins;
+    let on = ENABLED.load(Ordering::Acquire);
     if on {
         SKIPPED.fetch_add(1, Ordering::Relaxed);
     }
@@ -34,8 +37,12 @@ extern "C" fn add4(this: *mut c_void, horse: *mut c_void, cat: i32, skill: i32, 
     if skipping() {
         return;
     }
-    let f: Add4 = unsafe { std::mem::transmute(ORIG4.load(Ordering::Acquire)) };
-    f(this, horse, cat, skill, time, m)
+    // every argument, including IL2CPP's MethodInfo*, goes on to the game untouched
+    let p = ORIG4.load(Ordering::Acquire);
+    if p != 0 {
+        let f: Add4 = unsafe { std::mem::transmute(p) };
+        f(this, horse, cat, skill, time, m)
+    }
 }
 
 // AddCutInInfo(HorseData, RaceManager.CutInCategory, int skillId, string cutInName, float time) + MethodInfo*
@@ -44,8 +51,11 @@ extern "C" fn add5(this: *mut c_void, horse: *mut c_void, cat: i32, skill: i32, 
     if skipping() {
         return;
     }
-    let f: Add5 = unsafe { std::mem::transmute(ORIG5.load(Ordering::Acquire)) };
-    f(this, horse, cat, skill, name, time, m)
+    let p = ORIG5.load(Ordering::Acquire);
+    if p != 0 {
+        let f: Add5 = unsafe { std::mem::transmute(p) };
+        f(this, horse, cat, skill, name, time, m)
+    }
 }
 
 pub fn installed() -> bool {
@@ -61,6 +71,7 @@ pub fn skipped() -> usize {
 /// Install the hooks if the setting is on and they aren't in yet. Both must
 /// land, or neither is used (a half-installed skip would look broken).
 pub fn sync() {
+    ENABLED.store(crate::store::settings().skip_cutins && installed(), Ordering::Release);
     if installed() || failed() || !crate::store::settings().skip_cutins {
         return;
     }
@@ -68,6 +79,7 @@ pub fn sync() {
     match ok {
         Ok(()) => {
             INSTALLED.store(true, Ordering::Release);
+            ENABLED.store(true, Ordering::Release);
             crate::log("ult animation skip: hooked AddCutInInfo (both overloads)");
         }
         Err(e) => {
@@ -78,6 +90,8 @@ pub fn sync() {
     }
 }
 
+/// Runs on the game's main thread, the same thread that queues cut-ins, so no
+/// cut-in can arrive between a hook going in and its trampoline being stored.
 unsafe fn install() -> Result<(), String> {
     let class = crate::find_class("umamusume.dll", "Gallop", "RaceSkillCutInReserveCreator");
     if class.is_null() {

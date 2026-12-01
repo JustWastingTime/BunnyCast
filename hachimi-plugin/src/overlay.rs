@@ -472,7 +472,9 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
             painter.rect_filled(bar, CornerRadius::same((2.0 * k) as u8), tc);
         }
         let place = if r.finished { r.finish_place.unwrap_or(r.rank) } else { r.rank };
-        painter.text(Pos2::new(rect.min.x + 26.0 * k, mid), Align2::CENTER_CENTER, place.to_string(), bold(15.0 * k), muted());
+        // the place number stays in its slot; only the runner slides past it
+        let slot_mid = rect.min.y + head + 4.0 * k + target + row_h / 2.0;
+        painter.text(Pos2::new(rect.min.x + 26.0 * k, slot_mid), Align2::CENTER_CENTER, place.to_string(), bold(15.0 * k), muted());
         num_badge(painter, Pos2::new(rect.min.x + 52.0 * k, mid), 11.0 * k, r, 12.0 * k, None);
         let name_x = rect.min.x + 72.0 * k;
         let gap_w = if o.look.gaps { 46.0 * k } else { 0.0 };

@@ -59,6 +59,7 @@
     if (moves.size && latest?.engine?.race) renderStandings(latest.engine, latest.settings);
   }, 200);
 
+  const slotEls = [];
   function renderStandings(e, s) {
     const rowH = parseFloat(getComputedStyle(document.body).getPropertyValue('--row-h')) || 40;
     const live = new Set();
@@ -74,7 +75,16 @@
       const sub = s.modules.subline ? subline(r, s.labels, s.teams) : null;
       li.className = `row${r.finished ? ' done' : ''}${sub?.color ? ' team' : ''}`;
       if (li._team !== (sub?.color || '')) li.style.setProperty('--team', (li._team = sub?.color || '') || null);
-      const html = `<span class="rank">${r.finished ? r.finishPlace : r.rank}</span>
+      // the place number stays in its slot; only the runner slides past it
+      let slot = slotEls[i];
+      if (!slot) {
+        slot = slotEls[i] = document.createElement('li');
+        $('rows').prepend(slot);
+      }
+      slot.className = `slot${r.finished ? ' done' : ''}`;
+      slot.textContent = r.finished ? r.finishPlace : r.rank;
+      slot.style.transform = `translateY(${i * rowH}px)`;
+      const html = `<span class="rank"></span>
         <span class="num" style="${numStyle(r)}">${r.gate}</span>
         <span class="who"><span class="n">${esc(r.name)}</span>${sub ? `<span class="t">${sub.prefix ? `${esc(sub.prefix)} ` : ''}${sub.label ? `<span class="label">${esc(sub.text)}</span>` : esc(sub.text)}</span>` : ''}</span>
         ${s.modules.changes ? ((mv) => `<span class="chg${mv ? (mv.net > 0 ? ' up show' : ' down show') : ''}">${mv ? `${mv.net > 0 ? '▲' : '▼'}${Math.abs(mv.net)}` : ''}</span>`)(moveOf(r.id)) : ''}
@@ -86,6 +96,7 @@
       li.style.transform = `translateY(${i * rowH}px)`;
     });
     for (const [id, li] of rowEls) if (!live.has(id)) (li.remove(), rowEls.delete(id));
+    while (slotEls.length > e.ranking.length) slotEls.pop().remove();
     $('rows').style.height = `${e.ranking.length * rowH + 8}px`;
     placeStandings(s);
     $('stPhase').textContent = { gate: 'Ready', running: 'Live', finished: 'Final' }[e.phase] || '';

@@ -534,44 +534,54 @@ unsafe extern "C" fn sample_on_main_thread() {
     SAMPLE_PENDING.store(false, Ordering::Release);
 }
 
-/// Registers this thread with the game's runtime (il2cpp_thread_attach).
+type DomainGet = unsafe extern "C" fn() -> *mut c_void;
+type ThreadAttach = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type ThreadDetach = unsafe extern "C" fn(*mut c_void);
+static RT_FNS: OnceLock<(DomainGet, ThreadAttach, ThreadDetach)> = OnceLock::new();
+
+/// Registers this thread with the game's runtime for as long as the guard lives
+/// (il2cpp_thread_attach, then il2cpp_thread_detach on drop).
 /// Hachimi's schedule call builds a managed object; doing that from a thread
 /// the runtime doesn't know about can crash the game when the garbage
-/// collector runs (e.g. during a scene change). Returns false if it can't.
-fn attach_worker_thread() -> bool {
-    thread_local!(static ATTACHED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
-    ATTACHED.with(|a| {
-        if let Some(v) = a.get() {
-            return v;
+/// collector runs (e.g. during a scene change). Staying attached for good is
+/// no better: when the game quits, the runtime waits for every attached
+/// thread to finish, and ours never does, so the game hangs ("Not
+/// responding" on Alt+F4). So the worker attaches only around each call.
+struct Attached(*mut c_void, ThreadDetach);
+impl Drop for Attached {
+    fn drop(&mut self) {
+        unsafe { (self.1)(self.0) };
+    }
+}
+fn attach_worker_thread() -> Option<Attached> {
+    let fns = match RT_FNS.get() {
+        Some(f) => *f,
+        None => unsafe {
+            let (Some(dg), Some(at), Some(de)) = (sym::<DomainGet>("il2cpp_domain_get"), sym::<ThreadAttach>("il2cpp_thread_attach"), sym::<ThreadDetach>("il2cpp_thread_detach")) else {
+                return None;
+            };
+            *RT_FNS.get_or_init(|| (dg, at, de))
+        },
+    };
+    unsafe {
+        let d = (fns.0)();
+        if d.is_null() {
+            return None;
         }
-        let ok = unsafe {
-            let domain_get: Option<unsafe extern "C" fn() -> *mut c_void> = sym("il2cpp_domain_get");
-            let attach: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void> = sym("il2cpp_thread_attach");
-            match (domain_get, attach) {
-                (Some(dg), Some(at)) => {
-                    let d = dg();
-                    !d.is_null() && !at(d).is_null()
-                }
-                _ => false,
-            }
-        };
-        if ok {
-            log("worker thread attached to the game runtime");
-            a.set(Some(true));
-        }
-        ok
-    })
+        let th = (fns.1)(d);
+        (!th.is_null()).then(|| Attached(th, fns.2))
+    }
 }
 
 fn request_sample() {
-    if !attach_worker_thread() {
-        return; // the runtime isn't up yet: try again next time
-    }
     if SAMPLE_PENDING.load(Ordering::Acquire) {
         return; // main thread busy (loading screen etc.): don't pile up
     }
     let a = api();
     let (Some(main), Some(sched)) = (a.get_main_thread, a.schedule_on_thread) else { return };
+    let Some(_attached) = attach_worker_thread() else {
+        return; // the runtime isn't up yet: try again next time
+    };
     unsafe {
         let th = main();
         if th.is_null() {

@@ -127,6 +127,14 @@ unsafe extern "C" fn thread_attach(_d: *mut c_void) -> *mut c_void {
     ATTACHED.lock().unwrap().push(std::thread::current().name().unwrap_or("?").to_string());
     2 as _
 }
+static DETACHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+unsafe extern "C" fn thread_detach(_t: *mut c_void) {
+    let me = std::thread::current().name().unwrap_or("?").to_string();
+    let mut a = ATTACHED.lock().unwrap();
+    let i = a.iter().position(|x| *x == me).expect("detach without attach");
+    a.remove(i);
+    DETACHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 unsafe extern "C" fn resolve_symbol(n: *const c_char) -> *mut c_void {
     match s(n).as_str() {
         "il2cpp_object_get_class" => object_get_class as _,
@@ -138,6 +146,7 @@ unsafe extern "C" fn resolve_symbol(n: *const c_char) -> *mut c_void {
         "il2cpp_field_get_type" => field_get_type as _,
         "il2cpp_domain_get" => domain_get as _,
         "il2cpp_thread_attach" => thread_attach as _,
+        "il2cpp_thread_detach" => thread_detach as _,
         _ => null_mut(),
     }
 }
@@ -386,6 +395,11 @@ fn main() {
     std::thread::sleep(Duration::from_millis(600));
     println!("menu (after race): {:?}", draw_menu(None));
     println!("in-game overlay would draw after the race: {}", bunnycast::overlay_ready());
-    println!("threads attached to the runtime: {:?}", ATTACHED.lock().unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let left = ATTACHED.lock().unwrap().clone();
+    let n = DETACHES.load(std::sync::atomic::Ordering::Relaxed);
+    println!("attach/detach pairs: {n}, still attached between calls: {left:?}");
+    assert!(n > 0, "worker never attached");
+    assert!(left.len() <= 1, "worker thread stays attached (game would hang on quit): {left:?}");
     println!("DONE");
 }

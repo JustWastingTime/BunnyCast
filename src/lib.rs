@@ -1,23 +1,24 @@
-//! BunnyCast for Hachimi-Edge.
+//! BunnyCast for Hachimi-Edge: a race overlay drawn inside the game.
 //!
-//! Puts simple BunnyCast controls in the Hachimi menu and tells BunnyCast (on
-//! this PC, http://127.0.0.1:5310) the game's race clock, so the overlay starts
-//! at the gate and stays in sync on its own.
+//! It reads the race files horseACT saves, follows the game's race clock, and
+//! draws standings and a race tracker on top of the game, with its settings in
+//! Hachimi's own menu.
 //!
-//! This plugin installs NO hooks. It never calls Hachimi's interceptor. It only:
-//!   * draws a section in Hachimi's own menu (Hachimi's GUI API),
-//!   * reads three fields once in a while on the game's main thread, using the
-//!     same race objects Hachimi's own race playback slider reads
-//!     (RaceManager -> _horseManager -> _reader -> _curTime),
-//!   * talks to BunnyCast over localhost from its own background thread,
+//! With default settings it installs NO hooks. It only:
+//!   * draws its menu and overlay through Hachimi's plugin API (menu section and
+//!     present callback),
+//!   * reads a few fields on the game's main thread, the same race objects
+//!     Hachimi's race playback slider reads
+//!     (RaceManager -> _horseManager -> _reader -> _curTime), and calls one
+//!     read-only getter (RaceManagerReplayBase.IsPlayingCutIn),
 //!   * for "Hide game UI", presses Hachimi's own hide-UI key for you.
-//! It never writes game memory, never calls game methods, and sends nothing
-//! to the game's servers.
+//! It never writes game memory and sends nothing anywhere: no network use.
+//! The one exception is the opt-in "Skip ult animations" setting (off by
+//! default), which hooks the cut-in queue; see cutin_skip.rs.
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 mod cutin_skip;
-mod http;
 pub mod overlay;
 pub mod race;
 pub mod store;
@@ -308,12 +309,6 @@ fn clock_state_text() -> &'static str {
     }
 }
 
-#[derive(Clone, Default)]
-struct Bunny {
-    connected: bool,
-    clock_sync: bool,
-}
-static BUNNY: Mutex<Bunny> = Mutex::new(Bunny { connected: false, clock_sync: true });
 
 /// Everything the renderer needs for one frame, or None when nothing should show.
 pub struct Plan {
@@ -679,17 +674,13 @@ fn request_sample() {
 }
 
 // ---------------------------------------------------------------------------
-// Background worker: samples the clock, and tells the BunnyCast app (if it's
-// running, for the OBS overlay) where the race is
+// Background worker: samples the race clock and runs the game-UI auto hide
 // ---------------------------------------------------------------------------
 
 fn worker() {
     let mut pending_since: Option<Instant> = None;
-    let mut was_running = false;
     let mut was_in_race = false;
-    let mut last_poll = Instant::now() - Duration::from_secs(10);
     let mut last_cfg = Instant::now() - Duration::from_secs(10);
-    let mut pushed_roster = 0u64;
     loop {
         std::thread::sleep(Duration::from_millis(50));
         let _ = catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -718,42 +709,6 @@ fn worker() {
             let running = RUNNING.load(Ordering::Acquire);
             let t = f32::from_bits(CLOCK_BITS.load(Ordering::Acquire));
             auto_hide_ui(in_race, running, t);
-
-            // the BunnyCast app is optional: only for the OBS browser source
-            let (connected, sync) = BUNNY.lock().map(|b| (b.connected, b.clock_sync)).unwrap_or((false, true));
-            let send_clock = connected && sync && in_race && (running || was_running);
-            if send_clock || last_poll.elapsed() > Duration::from_secs(3) {
-                last_poll = Instant::now();
-                let body = if send_clock { format!("{{\"t\":{t:.3},\"running\":{running}}}") } else { "{}".into() };
-                let res = http::post("/api/clock", &body);
-                if let Ok(mut b) = BUNNY.lock() {
-                    if res.is_ok() && !b.connected {
-                        log("BunnyCast app connected (OBS overlay will follow the game)");
-                    }
-                    b.connected = res.is_ok();
-                    if let Ok(r) = &res {
-                        b.clock_sync = http::json_bool(r, "clockSync").unwrap_or(true);
-                    }
-                }
-            }
-            was_running = running;
-
-            // keep the OBS overlay's notes the same as the player list here
-            let ver = store::ROSTER_VERSION.load(Ordering::Acquire);
-            if connected && ver != pushed_roster {
-                let labels: serde_json::Map<String, serde_json::Value> = store::settings()
-                    .labels
-                    .iter()
-                    .filter(|(_, v)| !v.trim().is_empty())
-                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.trim().to_string())))
-                    .collect();
-                let body = serde_json::json!({ "labels": labels, "teams": store::settings().teams }).to_string();
-                if http::post("/api/settings", &body).is_ok() {
-                    pushed_roster = ver;
-                }
-            } else if !connected {
-                pushed_roster = 0;
-            }
         }));
     }
 }
@@ -846,8 +801,6 @@ unsafe fn draw_menu(ui: *mut c_void) {
     section(ui, "bc-layout", "Layout", false, sec_layout);
     section(ui, "bc-teams", "Teams", false, sec_teams);
     section(ui, "bc-gameui", "Game UI", false, sec_gameui);
-    let connected = BUNNY.lock().map(|b| b.connected).unwrap_or(false);
-    small(ui, if connected { "OBS app: connected" } else { "OBS app: off" });
     if let Some(f) = a.ui_separator {
         f(ui);
     }
@@ -1256,6 +1209,12 @@ fn game_window() -> isize {
 }
 
 /// Reads hachimi/config.json: (hide-UI hotkey enabled, key code).
+/// A key anywhere in Hachimi's config (some live under "windows").
+fn find_key<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    let o = v.as_object()?;
+    o.get(key).or_else(|| o.values().find_map(|c| find_key(c, key)))
+}
+
 fn hide_ui_hotkey() -> (bool, u32) {
     let mut enabled = false;
     let mut key = 0x2D; // VK_INSERT, Hachimi's default
@@ -1263,9 +1222,9 @@ fn hide_ui_hotkey() -> (bool, u32) {
     if let Some(p) = base {
         let dir = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
         let path = std::path::Path::new(&dir).join("config.json");
-        if let Ok(text) = std::fs::read_to_string(path) {
-            enabled = http::json_bool(&text, "hide_ingame_ui_hotkey").unwrap_or(false);
-            if let Some(k) = http::json_num(&text, "hide_ingame_ui_hotkey_bind") {
+        if let Some(cfg) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+            enabled = find_key(&cfg, "hide_ingame_ui_hotkey").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(k) = find_key(&cfg, "hide_ingame_ui_hotkey_bind").and_then(|v| v.as_u64()) {
                 key = k as u32;
             }
         }

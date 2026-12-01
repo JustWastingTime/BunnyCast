@@ -4,7 +4,7 @@
 //! buttons, and prints what the plugin drew.
 //!
 //! Run (Linux/macOS/Windows host):  cargo run --example fake_host --target <host>
-//! with BunnyCast running on BUNNYCAST_PORT (default 5310).
+//! with BC_HACHIMI_DIR pointing at a folder holding Hachimi's config.json.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr::null_mut;

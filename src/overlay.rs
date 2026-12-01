@@ -1,4 +1,4 @@
-//! The in-game overlay: the same two pieces as the OBS overlay (standings and
+//! The in-game overlay: two pieces (standings and
 //! the bottom race tracker), drawn with egui into the game's frame.
 //!
 //! Data comes straight from the horseACT race file (see race.rs), read at the
@@ -307,7 +307,7 @@ pub fn draw_race(ctx: &egui::Context, size: Vec2, race: &crate::race::Race, key:
 }
 
 // ---------------------------------------------------------------------------
-// colours (same as the OBS overlay)
+// colours
 // ---------------------------------------------------------------------------
 
 const WAKU: [(u32, u32); 8] = [
@@ -751,7 +751,7 @@ fn draw_tracker(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, pa
         let team = subline(r, &o.look.labels).filter(|s| !s.1.is_empty()).map(|s| team_color(&s.1, &o.look.teams));
         let ring = team.or_else(|| (Some(&r.id) == lead_id.as_ref()).then_some(o.look.accent));
         if r.finished {
-            // dim finished runners, like the OBS overlay
+            // dim finished runners
             num_badge(&clip, c, DOT_R * k, r, 18.0 * k, ring);
             clip.circle_filled(c, DOT_R * k, Color32::from_rgba_unmultiplied(14, 16, 24, 110));
         } else {

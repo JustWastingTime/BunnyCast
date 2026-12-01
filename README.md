@@ -1,76 +1,129 @@
 # BunnyCast
 
-A clean race overlay for Umamusume: Pretty Derby streams. It shows live
-**standings** and a **race tracker**, in two ways:
+A race overlay for Umamusume, drawn **inside the game window** by a
+[Hachimi-Edge](https://github.com/kairusds/Hachimi-Edge) plugin: live standings
+and a race tracker, in step with the game's own race clock. Made for streaming
+room matches and tournaments.
 
-- **In the game window**, with the Hachimi-Edge plugin (`hachimi-plugin/`). It
-  stays in step with the game's own race clock, and OBS Game Capture records it.
-- **As an OBS browser source**, with the BunnyCast app (this folder, Node.js).
+- Standings with gaps, running style icons, team colours and ▲/▼ position changes
+- A race tracker that starts at the left edge, follows the pack and stops at the goal
+- Hides the game's UI during the race and brings it back for the win/lose scene
+- Everything set from Hachimi's own menu
 
-Both read the race files that the horseACT plugin saves before each
-race, so positions, lanes and the final order are exact.
+## Install
 
-Features:
+You need Hachimi-Edge, and the horseACT plugin saving race files
+(BunnyCast reads the race from them).
 
-- Standings with a team tag and team colour per player (`Player [Team 3]`), and optional gaps to the runner ahead
-- A team manager in the Hachimi menu: every player you race is saved, you
-  define the tournament's teams and pick a team per player. Reset it when the
-  tournament is over.
-- Hidden on the lineup screen, fades in when the gates open
-- ▲/▼ position changes appear for a moment when someone moves
-- Race tracker that starts at the left edge, follows the pack and stops at the goal
-
-## Safe by design
-
-- The BunnyCast app **never touches the game**. It runs a small web server on
-  your own PC (`127.0.0.1:5310`) and only reads race files.
-- The Hachimi plugin runs inside the game like any Hachimi plugin. With default
-  settings it **adds no hooks of its own**, writes no game memory and sends
-  nothing to the game's servers. It reads the race clock (and whether an ult
-  cut-in is playing) through Hachimi's plugin API.
-- The one exception is the optional **Skip ult animations** setting, off by
-  default, which hooks the game's cut-in queue. It's marked with a warning in
-  the menu. Details are in [`hachimi-plugin/README.md`](hachimi-plugin/README.md).
-
-## In-game overlay (Hachimi-Edge)
-
-1. Download `bunnycast.dll` from the [Releases](../../releases) page.
-2. Copy it into the `hachimi` folder in your game folder (next to `config.json`).
-3. Add it to `load_libraries` in `hachimi/config.json`:
+1. Download `bunnycast.dll` from the [latest release](../../releases/latest).
+2. Copy it into the game folder (next to the game's `.exe`).
+3. Open `hachimi\config.json` in the game folder and add the DLL to `windows.load_libraries`:
    ```json
-   "load_libraries": ["horseACT.dll", "hachimi\\bunnycast.dll"]
+   "load_libraries": ["bunnycast.dll"]
    ```
-4. Restart the game. BunnyCast's controls are in the Hachimi menu.
+   If you already have other plugins there, add it to the list, e.g.
+   `["horseACT.dll", "hachimi_longshot.dll", "bunnycast.dll"]`.
+4. Optional, for hiding the game UI: in Hachimi's settings turn on
+   **Hide in-game UI hotkey** (the default key is Insert).
+5. Start the game. BunnyCast appears in Hachimi's menu.
 
-## OBS overlay (BunnyCast app)
+Updating: replace `bunnycast.dll` with the new one while the game is closed.
+Settings are kept in `hachimi\bunnycast.json`.
 
-1. Install [Node.js](https://nodejs.org) (LTS).
-2. Double-click `BunnyCast.bat`. The control room opens in your browser.
-3. In OBS add a **Browser Source**: `http://127.0.0.1:5310/broadcast`, 1920 × 1080.
+## How it works
 
-It watches `Documents\Saved races` (and its subfolders) for new race files.
-If the Hachimi plugin is installed, it keeps the OBS overlay in step with the
-game. Without it, press **Gates open!** in the control room when the race starts
-(or use `tools/BunnyCast-hotkeys.ahk` with AutoHotkey v2: F9 gates open,
-F10/F11 nudge).
+- **Race data:** horseACT writes a race file in the lobby, before each race, into
+  `Saved races` (it finds the folder from horseACT's own settings). The plugin
+  loads the newest one.
+- **Timing:** while a race is on screen the plugin reads the race's current time
+  20 times a second. This is the same value Hachimi's own race playback slider
+  uses. The overlay is drawn at exactly that time every frame, so pauses, skipped
+  cut-ins and fast-forwarding all stay in step.
+- **Drawing:** Hachimi calls each plugin once per frame (its "present callback"),
+  just before the frame is shown. The plugin draws there, then puts the graphics
+  state back as it was.
+  OBS **Game Capture** picks the overlay up like any other part of the game.
 
-From a terminal: `npm start`. Tests: `npm test`.
+## The Hachimi menu
 
-## Building the plugin
+- The race file that's loaded, and the race clock (if it says "waiting for the
+  game to start" in a race, press **Start race clock now**)
+- **Show overlay in game**
+- **Show:** Standings, Tracker, Gaps (to the runner ahead: metres while racing,
+  seconds at the finish), Running style (an icon: four arrows, the lit one shows End / Late / Pace / Front),
+  Highlights, Players first (player name as the main line, uma under it)
+- **Layout:** Right side, Size, standings Height, Opacity
+- **Teams:** opens the team manager. Every player from your races is saved
+  automatically. Add your tournament's teams (colours in list order: blue, red,
+  yellow, green, purple, orange, teal, pink) and pick a team per player. Team
+  players show a coloured stripe and team tag on the standings, and a ring in
+  the team colour on the tracker. **Reset (tournament over)** clears everything
+  (click twice).
+- **Game UI:** **Hide game UI during races** hides the game's UI when the gates
+  open and shows it again once everyone has finished (for the win/lose scene).
+  **Hide/show now** toggles it by hand. Both press Hachimi's own hide-UI key, so
+  Hachimi's **Hide ingame UI hotkey** setting must be on. After each ult
+  cut-in, BunnyCast quickly shows and re-hides the UI (a split-second flicker),
+  because a cut-in with the UI hidden leaves the skill popups small and centred.
+- **Skip ult animations** (off by default): stops ult cut-ins from playing, so
+  the race just carries on with the skill banner. **This is the only option that
+  hooks the game.** It hooks `RaceSkillCutInReserveCreator.AddCutInInfo` (the
+  same idea honse-tracker uses; our own code) and changes what the game does, so
+  use it at your own risk. Nothing is hooked until you turn it on. Turning it off
+  lets every ult play again; the hook itself stays until the game closes. If
+  another mod already skips cut-ins, leave this off.
 
-See [`hachimi-plugin/README.md`](hachimi-plugin/README.md#build-from-source).
-The GitHub Actions workflow builds `bunnycast.dll` on every push.
+**Highlights:** the race file already knows what happens next. A white "!" pops
+up over a runner who will gain 3+ places in the next 6 seconds, or 2+ places
+into the top 3. It stays until they get there. At most 2 at a time, and not in
+the first 5 seconds.
 
-## Project layout
+Settings are saved in `hachimi/bunnycast.json`. You can also set:
+
+- `teams` and `labels` (player → team), e.g. `"teams": ["Team 1"]`, `"labels": { "Bakushin": "Team 1" }` (easier from the menu)
+- `accent`: a colour like `"#ff6fae"`
+- `raceFolder`: a different race files folder
+
+If the menu says **"This race has no new race file"**, the newest file is older
+than this race. This can happen when horseACT doesn't save that race type, for
+example career races if you turned those off.
+
+## Safety
+
+- **No hooks** with default settings. It only uses Hachimi's interceptor if you
+  turn on **Skip ult animations** (see above).
+- It doesn't write game memory. It reads a few fields (`RaceManager` →
+  `_horseManager` → `_reader` → `_curTime`) and calls one read-only getter
+  (`RaceManagerReplayBase.IsPlayingCutIn`, the same one Hachimi uses for its race
+  slider) on the game's main thread through Hachimi's plugin API.
+- **No network use at all.** It only reads horseACT's race files on your PC.
+- Hide game UI just presses Hachimi's own hide-UI key for you.
+
+It still runs inside the game like any Hachimi plugin, so it is not zero contact
+with the game.
+
+## Build from source
 
 ```
-server.js, src/        BunnyCast app (race engine, race file parser, settings)
-public/                OBS overlay and control room pages
-test/                  Node tests (npm test)
-hachimi-plugin/        Hachimi-Edge plugin (Rust): menu, team manager, in-game overlay
-tools/                 Optional AutoHotkey hotkeys
+# on Linux/macOS (cross-compile; needs MinGW-w64)
+rustup target add x86_64-pc-windows-gnu
+cargo build --release                         # -> target/x86_64-pc-windows-gnu/release/bunnycast.dll
+
+# on Windows
+cargo build --release --target x86_64-pc-windows-msvc   # -> target/x86_64-pc-windows-msvc/release/bunnycast.dll
 ```
+
+Testing without the game:
+
+- `examples/fake_host.rs` pretends to be Hachimi with a running race (gates
+  open, an ult cut-in, a pause). It checks the clock, the menu, file loading,
+  the game-UI hiding and the ult skip.
+- `examples/preview.rs` draws the in-game overlay to an image on the CPU from a
+  race file at a chosen time.
+
+Releases: push a tag like `v1.0.0` (or run the "Build and release" workflow with
+a version) and GitHub Actions builds `bunnycast.dll` and publishes the release.
 
 ## License
 
-MIT
+[MIT](LICENSE)

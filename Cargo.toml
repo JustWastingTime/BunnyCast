@@ -1,8 +1,8 @@
 [package]
 name = "bunnycast"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
-description = "BunnyCast controls in the Hachimi-Edge menu. Adds no hooks of its own."
+description = "BunnyCast: an in-game race overlay for Umamusume, as a Hachimi-Edge plugin."
 license = "MIT"
 
 [lib]

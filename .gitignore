@@ -5,7 +5,7 @@ data/
 Thumbs.db
 
 # plugin build output and release files
-hachimi-plugin/target/
+target/
 *.dll
 *.zip
 *.ppm

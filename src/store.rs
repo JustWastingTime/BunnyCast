@@ -178,7 +178,7 @@ fn save_settings() {
 // player roster
 // ---------------------------------------------------------------------------
 
-/// Bumped whenever the roster changes (so the BunnyCast app can be told).
+/// Bumped whenever the roster changes.
 pub static ROSTER_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Who a note belongs to: the player (trainer) name, or the uma's name if a file has none.

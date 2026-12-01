@@ -33,6 +33,8 @@ pub struct Runner {
     pub club: String,
     pub finish_order: i64, // 1 = winner
     pub finish_time: f32,
+    /// running style: "Front", "Pace", "Late", "End" (or "Runaway"); empty if unknown
+    pub style: String,
 }
 
 #[derive(Debug)]
@@ -194,6 +196,7 @@ pub fn parse(text: &str) -> Result<Race, String> {
             club,
             finish_order: h["finishOrder"].as_i64().unwrap_or(res_order),
             finish_time: h["finishTimeRaw"].as_f64().map(|x| x as f32).unwrap_or(res_time),
+            style: style_name(&h),
         });
     }
 
@@ -281,6 +284,20 @@ impl Race {
         }
         v
     }
+}
+
+fn style_name(h: &Value) -> String {
+    if h["runningStyleEx"].as_str().is_some_and(|x| x.eq_ignore_ascii_case("oonige")) {
+        return "Runaway".into();
+    }
+    match h["responseHorseData"]["running_style"].as_i64() {
+        Some(1) => "Front",
+        Some(2) => "Pace",
+        Some(3) => "Late",
+        Some(4) => "End",
+        _ => "",
+    }
+    .into()
 }
 
 #[cfg(test)]

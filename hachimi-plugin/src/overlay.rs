@@ -35,6 +35,7 @@ pub struct Runner {
     pub track_distance: f64,
     pub lane: Option<f64>,
     pub finish_time: f32,
+    pub style: String,
 }
 
 #[derive(Clone, Default)]
@@ -51,6 +52,8 @@ pub struct Look {
     pub changes: bool,
     pub gaps: bool,
     pub highlights: bool,
+    pub style: bool,
+    pub players_first: bool,
     pub labels: HashMap<String, String>,
     pub teams: Vec<String>,
 }
@@ -84,7 +87,7 @@ pub struct Overlay {
     ended: bool,
     stopped_since: Option<Instant>,
     /// runners about to make a big move (Highlights): id -> shown until
-    highlight: HashMap<String, Instant>,
+    highlight: HashMap<String, (Instant, i64)>, // until, the place they're heading for
 }
 
 /// How long a ▲/▼ stays up after a position change, and how long it fades.
@@ -94,9 +97,8 @@ const MOVE_FADE: f32 = 0.6;
 const SETTLE_T: f32 = 5.0;
 /// Seconds the final result stays up once the race clock stops after the finish.
 const END_HOLD: f32 = 8.0;
-/// Highlights: look this many race seconds ahead, flag a gain of this many places.
-const HIGHLIGHT_AHEAD: f32 = 4.0;
-const HIGHLIGHT_GAIN: i64 = 2;
+/// Highlights: how many race seconds ahead to look.
+const HIGHLIGHT_AHEAD: f32 = 6.0;
 fn running_phase(t: f32, running: bool) -> bool {
     t > 0.0 || running
 }
@@ -126,6 +128,8 @@ fn look_from(st: &crate::store::Settings) -> Look {
         changes: st.changes,
         gaps: st.gaps,
         highlights: st.highlights,
+        style: st.style,
+        players_first: st.players_first,
         labels: st.labels.iter().cloned().collect(),
         teams: st.teams.clone(),
     }
@@ -192,25 +196,37 @@ pub fn draw_race(ctx: &egui::Context, size: Vec2, race: &crate::race::Race, key:
     o.race_meta = race.meta.clone();
     o.distance = race.distance as f64;
     let views = race.view_at(t);
-    // Highlights: the race file knows what happens next. Flag runners who will
-    // gain HIGHLIGHT_GAIN+ places in the next HIGHLIGHT_AHEAD seconds.
+    // Highlights: the race file knows what happens next. Flag a runner who is
+    // about to make a real move: 3+ places in the next HIGHLIGHT_AHEAD seconds,
+    // or 2+ places into the top 3. The "!" stays until the move is done.
     if o.look.highlights && running_phase(t, running) && t >= SETTLE_T && t + 0.5 < race.duration {
         let future = race.view_at((t + HIGHLIGHT_AHEAD).min(race.duration));
-        let mut gains: Vec<(usize, i64)> = views
+        let mut moves: Vec<(usize, i64, i64)> = views
             .iter()
             .filter(|v| !v.finished)
-            .filter_map(|v| future.iter().find(|f| f.idx == v.idx).map(|f| (v.idx, v.rank - f.rank)))
-            .filter(|&(_, g)| g >= HIGHLIGHT_GAIN)
+            .filter_map(|v| future.iter().find(|f| f.idx == v.idx).map(|f| (v.idx, v.rank - f.rank, f.rank)))
+            .filter(|&(_, gain, to)| gain >= 3 || (gain >= 2 && to <= 3))
             .collect();
-        gains.sort_by(|a, b| b.1.cmp(&a.1));
-        for (idx, _) in gains.into_iter().take(2) {
-            o.highlight.insert(idx.to_string(), now + std::time::Duration::from_secs_f32(HIGHLIGHT_AHEAD));
+        moves.sort_by(|a, b| b.1.cmp(&a.1));
+        for (idx, _, to) in moves {
+            if o.highlight.len() >= 2 {
+                break;
+            }
+            o.highlight.entry(idx.to_string()).or_insert((now + std::time::Duration::from_secs(9), to));
         }
     }
     if !o.look.highlights || t < SETTLE_T {
         o.highlight.clear();
     }
-    o.highlight.retain(|id, until| *until > now && views.iter().any(|v| v.idx.to_string() == *id && !v.finished));
+    // done once they reach the place they were heading for (plus a moment)
+    for v in &views {
+        if let Some(h) = o.highlight.get_mut(&v.idx.to_string()) {
+            if v.rank <= h.1 {
+                h.0 = h.0.min(now + std::time::Duration::from_millis(1200));
+            }
+        }
+    }
+    o.highlight.retain(|id, h| h.0 > now && views.iter().any(|v| v.idx.to_string() == *id && !v.finished));
     o.phase = if t <= 0.0 && !running {
         "gate".into()
     } else if views.iter().all(|v| v.finished) || t >= race.duration {
@@ -240,6 +256,7 @@ pub fn draw_race(ctx: &egui::Context, size: Vec2, race: &crate::race::Race, key:
                 track_distance: v.distance as f64,
                 lane: Some(v.lane as f64),
                 finish_time: r.finish_time,
+                style: r.style.clone(),
             }
         })
         .collect();
@@ -320,6 +337,8 @@ fn num_colors(r: &Runner) -> (Color32, Color32) {
 }
 
 const TEXT: Color32 = Color32::from_rgb(0xf4, 0xf5, 0xf8);
+/// the second line (player or uma): brighter than muted so it reads on stream
+const SUBTEXT: Color32 = Color32::from_rgb(0xd2, 0xd6, 0xe0);
 fn muted() -> Color32 {
     Color32::from_rgba_unmultiplied(0xf4, 0xf5, 0xf8, 148)
 }
@@ -402,7 +421,7 @@ fn num_badge(painter: &egui::Painter, c: Pos2, radius: f32, r: &Runner, font_px:
 }
 
 fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, panel: Color32, dt: f64) {
-    let row_h = 40.0 * k;
+    let row_h = 42.0 * k;
     let w = if o.look.gaps { 336.0 * k } else { 300.0 * k };
     let head = 36.0 * k;
     let h = head + o.ranking.len() as f32 * row_h + 8.0 * k;
@@ -467,27 +486,54 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
             };
             painter.text(Pos2::new(rect.max.x - 14.0 * k, mid), Align2::RIGHT_CENTER, text, reg(11.0 * k), muted());
         }
-        let name_y = if sub.is_some() { mid - 7.0 * k } else { mid };
-        let name = elide(painter, &r.name, bold(15.0 * k), max_w);
-        painter.text(Pos2::new(name_x, name_y), Align2::LEFT_CENTER, name, bold(15.0 * k), if r.finished { muted() } else { TEXT });
-        if let Some((plain, note)) = sub {
-            let y = mid + 9.0 * k;
-            if note.is_empty() {
-                let t = elide(painter, &plain, reg(11.0 * k), max_w);
-                painter.text(Pos2::new(name_x, y), Align2::LEFT_CENTER, t, reg(11.0 * k), muted());
+        // two lines: the uma and the player (either can be the main line), then the
+        // team tag and the running style
+        let team_note = sub.as_ref().map(|s| s.1.clone()).unwrap_or_default();
+        let player_first = o.look.players_first && !r.trainer.is_empty();
+        let (main, second) = if player_first {
+            (r.trainer.clone(), r.name.clone())
+        } else if !o.look.subline {
+            (r.name.clone(), String::new())
+        } else {
+            let second = if team_note.is_empty() {
+                [r.trainer.as_str(), r.club.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ")
             } else {
-                // "Player - [TEAM 3]": the team tag always shows in full; the player name gives way
+                r.trainer.clone()
+            };
+            (r.name.clone(), second)
+        };
+        let style_tag = if o.look.style && !r.style.is_empty() { r.style.to_uppercase() } else { String::new() };
+        let has_second = !second.is_empty() || !team_note.is_empty() || !style_tag.is_empty();
+        let name_y = if has_second { mid - 8.0 * k } else { mid };
+        let main_c = if r.finished { muted() } else { TEXT };
+        let main = elide(painter, &main, bold(15.0 * k), max_w);
+        painter.text(Pos2::new(name_x, name_y), Align2::LEFT_CENTER, main, bold(15.0 * k), main_c);
+        if has_second {
+            let y = mid + 9.0 * k;
+            let dark = Color32::from_rgb(0x12, 0x14, 0x18);
+            let pad = 5.0 * k;
+            // tags first (they always show in full), the name gives way
+            let tag = (!team_note.is_empty()).then(|| painter.layout_no_wrap(elide(painter, &team_note, bold(11.0 * k), max_w * 0.6), bold(11.0 * k), dark));
+            let sty = (!style_tag.is_empty()).then(|| painter.layout_no_wrap(style_tag.clone(), bold(9.5 * k), muted()));
+            let tag_w = tag.as_ref().map(|g| g.size().x + pad * 2.0 + 5.0 * k).unwrap_or(0.0);
+            let sty_w = sty.as_ref().map(|g| g.size().x + pad * 1.6 + 5.0 * k).unwrap_or(0.0);
+            let sec_font = bold(12.5 * k);
+            let sec_c = if r.finished { muted() } else { SUBTEXT };
+            let second = elide(painter, &second, sec_font.clone(), (max_w - tag_w - sty_w).max(0.0));
+            let sw = if second.is_empty() { 0.0 } else { painter.layout_no_wrap(second.clone(), sec_font.clone(), sec_c).size().x };
+            painter.text(Pos2::new(name_x, y), Align2::LEFT_CENTER, second, sec_font, sec_c);
+            let mut x = name_x + sw + if sw > 0.0 { 5.0 * k } else { 0.0 };
+            if let Some(g) = tag {
                 let tc = team.unwrap_or(o.look.accent);
-                let pad = 5.0 * k;
-                let note = elide(painter, &note, bold(10.5 * k), max_w - pad * 2.0);
-                let tag = painter.layout_no_wrap(note, bold(10.5 * k), Color32::from_rgb(0x12, 0x14, 0x18));
-                let tag_w = tag.size().x + pad * 2.0;
-                let plain = elide(painter, &plain, reg(11.0 * k), (max_w - tag_w).max(0.0));
-                let pw = painter.layout_no_wrap(plain.clone(), reg(11.0 * k), muted()).size().x;
-                painter.text(Pos2::new(name_x, y), Align2::LEFT_CENTER, plain, reg(11.0 * k), muted());
-                let tr = Rect::from_min_size(Pos2::new(name_x + pw, y - 7.5 * k), Vec2::new(tag_w, 15.0 * k));
+                let tr = Rect::from_min_size(Pos2::new(x, y - 8.0 * k), Vec2::new(g.size().x + pad * 2.0, 16.0 * k));
                 painter.rect_filled(tr, CornerRadius::same((4.0 * k) as u8), tc);
-                painter.galley(tr.center() - tag.size() / 2.0, tag, Color32::from_rgb(0x12, 0x14, 0x18));
+                painter.galley(tr.center() - g.size() / 2.0, g, dark);
+                x = tr.max.x + 5.0 * k;
+            }
+            if let Some(g) = sty {
+                let tr = Rect::from_min_size(Pos2::new(x, y - 7.0 * k), Vec2::new(g.size().x + pad * 1.6, 14.0 * k));
+                painter.rect_stroke(tr, CornerRadius::same((3.0 * k) as u8), Stroke::new(1.0, Color32::from_white_alpha(60)), StrokeKind::Inside);
+                painter.galley(tr.center() - g.size() / 2.0, g, muted());
             }
         }
         let mv = o.moves.get(&r.id).map(|&(n, at)| (n, at.elapsed().as_secs_f32())).filter(|&(n, age)| n != 0 && age < MOVE_SHOW);

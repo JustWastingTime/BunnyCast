@@ -1,4 +1,4 @@
-//! Prints, for each race second, the biggest gain in places over the next 4s
+//! Prints, for each race second, the biggest gain in places over the next 6s
 //! (what the Highlights toggle looks for).
 //!   cargo run --example gains --target <host> -- race.json
 fn main() {
@@ -7,7 +7,7 @@ fn main() {
     let mut t = 5.0;
     while t < race.duration {
         let now = race.view_at(t);
-        let fut = race.view_at((t + 4.0).min(race.duration));
+        let fut = race.view_at((t + 6.0).min(race.duration));
         let best = now
             .iter()
             .filter(|v| !v.finished)

@@ -34,20 +34,26 @@ If it's running, the plugin also keeps the OBS overlay in step with the game.
 
 ## The Hachimi menu
 
-- The race file that's loaded, and the race clock
-- **Show overlay in game**, **Standings**, **Tracker**, **Right side**, **Gaps** (the gap to the runner ahead: metres while racing, seconds at the finish), **Highlights** (a "!" on the tracker over a runner who is about to gain 2+ places in the next 4 seconds; the race file knows what comes next)
-- **Size**, standings **Height** (Up/Down; 50% is centred above the tracker) and **Opacity**
-- **Hide/show game UI**: presses Hachimi's own hide-UI key for you. It only works
-  when Hachimi's **Hide ingame UI hotkey** setting is on; the menu says so when it's off.
-  Hachimi's own **Danger Zone > Toggle game UI** button does the same thing.
-- **Teams...**: every player from your races is saved automatically. Add your
-  tournament's teams, rename them, and pick a team for each player from a dropdown.
-  Teams take colours in list order: blue, red, yellow, green, purple, orange, teal, pink.
-  A team player shows on the standings as `Player [Team 3]` with a stripe in the team
-  colour, and wears a ring of that colour on the tracker (in game and in OBS).
-  Players in the current race are listed first, marked `*`. **Reset (tournament over)**
-  clears all players and teams (click it twice within 5 seconds).
-- Whether the BunnyCast app (for OBS) is connected
+- The race file that's loaded, and the race clock (if it says "waiting for the
+  game to start" in a race, press **Start race clock now**)
+- **Show overlay in game**
+- **Show:** Standings, Tracker, Gaps (to the runner ahead: metres while racing,
+  seconds at the finish), Running style (FRONT / PACE / LATE / END tag),
+  Highlights, Players first (player name as the main line, uma under it)
+- **Layout:** Right side, Size, standings Height, Opacity
+- **Teams:** opens the team manager. Every player from your races is saved
+  automatically. Add your tournament's teams (colours in list order: blue, red,
+  yellow, green, purple, orange, teal, pink) and pick a team per player. Team
+  players show a coloured stripe and team tag on the standings, and a ring in
+  the team colour on the tracker. **Reset (tournament over)** clears everything
+  (click twice).
+- **Game UI:** Hide/show game UI presses Hachimi's own hide-UI key, so Hachimi's
+  **Hide ingame UI hotkey** setting must be on.
+
+**Highlights:** the race file already knows what happens next. A white "!" pops
+up over a runner who will gain 3+ places in the next 6 seconds, or 2+ places
+into the top 3. It stays until they get there. At most 2 at a time, and not in
+the first 5 seconds.
 
 Settings are saved in `hachimi/bunnycast.json`. You can also set:
 

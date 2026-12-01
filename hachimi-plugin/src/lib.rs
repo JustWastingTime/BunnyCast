@@ -177,8 +177,10 @@ pub extern "C" fn hachimi_init_v3(get_api: GetApiFn, version: i32) -> InitResult
                 f(Some(on_game_initialized), null_mut());
                 // just in case the callback never comes
                 std::thread::spawn(|| {
-                    std::thread::sleep(Duration::from_secs(90));
-                    GAME_READY.store(true, Ordering::Release);
+                    std::thread::sleep(Duration::from_secs(30));
+                    if !GAME_READY.swap(true, Ordering::AcqRel) {
+                        log("game ready (timer)");
+                    }
                 });
             },
             // older builds: assume the game is up after a while
@@ -211,7 +213,9 @@ pub extern "C" fn hachimi_init_v3(get_api: GetApiFn, version: i32) -> InitResult
 }
 
 unsafe extern "C" fn on_game_initialized(_: *mut c_void) {
-    GAME_READY.store(true, Ordering::Release);
+    if !GAME_READY.swap(true, Ordering::AcqRel) {
+        log("game ready");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -231,6 +235,8 @@ static PREV_CLOCK_BITS: AtomicU32 = AtomicU32::new(0);
 static SAMPLED_MS: AtomicU64 = AtomicU64::new(0);
 /// Race objects could not be found in this game version.
 static SYNC_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+/// How many clock samples have run on the main thread (0 = none yet).
+static SAMPLES_RUN: AtomicU64 = AtomicU64::new(0);
 /// Why the clock reads what it reads (shown in the menu, for troubleshooting).
 static CLOCK_STATE: AtomicU32 = AtomicU32::new(0);
 static START: OnceLock<Instant> = OnceLock::new();
@@ -244,7 +250,10 @@ fn ms_now() -> u64 {
 
 fn clock_state_text() -> &'static str {
     match CLOCK_STATE.load(Ordering::Acquire) {
+        0 if !GAME_READY.load(Ordering::Acquire) => "waiting for the game to start",
+        0 if SAMPLES_RUN.load(Ordering::Acquire) == 0 => "waiting for the game's main thread",
         0 => "waiting for the game",
+        97 => "waiting for the race code to load",
         1 => "no race on screen",
         2 => "race scene closing",
         3 => "race loading",
@@ -337,7 +346,9 @@ struct Race {
 unsafe impl Send for Race {}
 unsafe impl Sync for Race {}
 
-static RACE: OnceLock<Option<Race>> = OnceLock::new();
+/// The race clock's classes and fields, found once the game has loaded them.
+static RACE: OnceLock<Race> = OnceLock::new();
+static RACE_TRIES: AtomicU32 = AtomicU32::new(0);
 
 unsafe fn sym<T: Copy>(name: &str) -> Option<T> {
     let f = api().resolve_symbol?;
@@ -459,12 +470,23 @@ unsafe fn is_alive(r: &Race, obj: *mut c_void) -> bool {
 
 /// Runs on the game's main thread (scheduled by the worker). Read-only.
 unsafe fn sample_inner() {
-    let race = RACE.get_or_init(|| init_race());
-    let Some(r) = race else {
-        SYNC_UNAVAILABLE.store(true, Ordering::Release);
-        CLOCK_STATE.store(99, Ordering::Release);
-        IN_RACE.store(false, Ordering::Release);
-        return;
+    SAMPLES_RUN.fetch_add(1, Ordering::AcqRel);
+    // the game may not have loaded its race classes yet: try again for a while
+    let r = match RACE.get() {
+        Some(r) => r,
+        None => match init_race() {
+            Some(r) => RACE.get_or_init(|| r),
+            None => {
+                if RACE_TRIES.fetch_add(1, Ordering::AcqRel) > 600 {
+                    SYNC_UNAVAILABLE.store(true, Ordering::Release);
+                    CLOCK_STATE.store(99, Ordering::Release);
+                } else {
+                    CLOCK_STATE.store(97, Ordering::Release);
+                }
+                IN_RACE.store(false, Ordering::Release);
+                return;
+            }
+        },
     };
     let mut state = 1;
     let mut t = 0f32;
@@ -533,17 +555,17 @@ fn attach_worker_thread() -> bool {
                 _ => false,
             }
         };
-        log(if ok { "worker thread attached to the game runtime" } else { "could not attach worker thread; race clock off" });
-        a.set(Some(ok));
+        if ok {
+            log("worker thread attached to the game runtime");
+            a.set(Some(true));
+        }
         ok
     })
 }
 
 fn request_sample() {
     if !attach_worker_thread() {
-        SYNC_UNAVAILABLE.store(true, Ordering::Release);
-        CLOCK_STATE.store(99, Ordering::Release);
-        return;
+        return; // the runtime isn't up yet: try again next time
     }
     if SAMPLE_PENDING.load(Ordering::Acquire) {
         return; // main thread busy (loading screen etc.): don't pile up
@@ -697,70 +719,102 @@ unsafe fn draw_menu(ui: *mut c_void) {
     match &loaded {
         Some(l) => {
             label(ui, &short(&l.race.name, 30));
-            small(ui, &short(&l.file, 36));
+            small(ui, &short(&l.file, 28));
             if in_race && !file_matches(l, t) {
-                small(ui, "This race has no new race file");
+                small(ui, "No new file for this race");
             }
         }
         None => {
             let err = store::LAST_ERROR.lock().unwrap().clone();
             label(ui, "No race file yet");
-            small(ui, &short(if err.is_empty() { "horseACT saves one in the lobby" } else { &err }, 40));
+            small(ui, &short(if err.is_empty() { "horseACT saves one in the lobby" } else { &err }, 32));
         }
     }
     if in_race {
         small(ui, &format!("Race clock {:.1}s{}", t, if RUNNING.load(Ordering::Acquire) { " · running" } else { "" }));
     } else {
         small(ui, &format!("Race clock: {}", clock_state_text()));
+        if !GAME_READY.load(Ordering::Acquire) && button(ui, "Start race clock now") {
+            GAME_READY.store(true, Ordering::Release);
+            log("game ready (menu)");
+        }
     }
 
     let mut on = store::settings().enabled;
     if checkbox(ui, "Show overlay in game", &mut on) {
         store::update_settings(|x| x.enabled = on);
     }
-    row(ui, row_parts);
-    row(ui, row_size);
-    row(ui, row_opacity);
-    let st = store::settings();
-    let in_team = st.labels.iter().filter(|(_, v)| !v.trim().is_empty()).count();
-    small(ui, &format!("Players: {} saved, {in_team} in {} teams", st.labels.len(), st.teams.len()));
-    if button(ui, "Teams...") {
-        open_players_window();
-    }
-    if button(ui, "Hide/show game UI") {
-        toggle_game_ui();
-    }
-    if !HIDE_UI_READY.load(Ordering::Acquire) {
-        small(ui, "Needs Hachimi setting: Hide ingame UI hotkey");
-        small(ui, "(or Danger Zone > Toggle game UI)");
-    }
+    // grouped and stacked, so the section stays as narrow as Hachimi's own
+    section(ui, "bc-show", "Show", true, sec_show);
+    section(ui, "bc-layout", "Layout", false, sec_layout);
+    section(ui, "bc-teams", "Teams", false, sec_teams);
+    section(ui, "bc-gameui", "Game UI", false, sec_gameui);
     let connected = BUNNY.lock().map(|b| b.connected).unwrap_or(false);
-    small(ui, if connected { "OBS app: connected, follows the game" } else { "OBS app: off (only for OBS browser source)" });
+    small(ui, if connected { "OBS app: connected" } else { "OBS app: off" });
     if let Some(f) = a.ui_separator {
         f(ui);
     }
 }
 
-extern "C" fn row_parts(ui: *mut c_void, _: *mut c_void) {
+unsafe fn section(ui: *mut c_void, id: &str, title: &str, open: bool, cb: UiCb) {
+    match api().ui_collapsing_header {
+        Some(f) => {
+            f(ui, cstr(id).as_ptr(), cstr(title).as_ptr(), open, Some(cb), null_mut());
+        }
+        None => {
+            label(ui, title);
+            cb(ui, null_mut());
+        }
+    }
+}
+
+/// A checkbox bound to a setting.
+unsafe fn toggle(ui: *mut c_void, text: &str, get: fn(&store::Settings) -> bool, set: fn(&mut store::Settings, bool)) {
+    let mut v = get(&store::settings());
+    if checkbox(ui, text, &mut v) {
+        store::update_settings(|x| set(x, v));
+    }
+}
+
+extern "C" fn sec_show(ui: *mut c_void, _: *mut c_void) {
     let _ = catch_unwind(|| unsafe {
-        let s = store::settings();
-        let (mut a, mut b, mut c) = (s.standings, s.tracker, s.right);
-        if checkbox(ui, "Standings", &mut a) {
-            store::update_settings(|x| x.standings = a);
+        toggle(ui, "Standings", |s| s.standings, |s, v| s.standings = v);
+        toggle(ui, "Tracker", |s| s.tracker, |s, v| s.tracker = v);
+        toggle(ui, "Gaps", |s| s.gaps, |s, v| s.gaps = v);
+        toggle(ui, "Running style", |s| s.style, |s, v| s.style = v);
+        toggle(ui, "Highlights (!)", |s| s.highlights, |s, v| s.highlights = v);
+        toggle(ui, "Players first", |s| s.players_first, |s, v| s.players_first = v);
+    });
+}
+
+extern "C" fn sec_layout(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        toggle(ui, "Right side", |s| s.right, |s, v| s.right = v);
+        row(ui, row_size);
+        row(ui, row_height);
+        row(ui, row_opacity);
+    });
+}
+
+extern "C" fn sec_teams(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let st = store::settings();
+        let in_team = st.labels.iter().filter(|(_, v)| !v.trim().is_empty()).count();
+        small(ui, &format!("{} players, {in_team} in {} teams", st.labels.len(), st.teams.len()));
+        if button(ui, "Teams...") {
+            open_players_window();
         }
-        if checkbox(ui, "Tracker", &mut b) {
-            store::update_settings(|x| x.tracker = b);
+    });
+}
+
+extern "C" fn sec_gameui(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        if button(ui, "Hide/show game UI") {
+            toggle_game_ui();
         }
-        if checkbox(ui, "Right side", &mut c) {
-            store::update_settings(|x| x.right = c);
-        }
-        let mut g = s.gaps;
-        if checkbox(ui, "Gaps", &mut g) {
-            store::update_settings(|x| x.gaps = g);
-        }
-        let mut h = s.highlights;
-        if checkbox(ui, "Highlights", &mut h) {
-            store::update_settings(|x| x.highlights = h);
+        if !HIDE_UI_READY.load(Ordering::Acquire) {
+            small(ui, "Turn on Hachimi's");
+            small(ui, "\"Hide ingame UI hotkey\" first");
         }
     });
 }
@@ -775,7 +829,13 @@ extern "C" fn row_size(ui: *mut c_void, _: *mut c_void) {
         if small_button(ui, "+") {
             store::update_settings(|x| x.scale = (x.scale + 10).min(200));
         }
-        small(ui, &format!("  Height {}%", s.standings_y));
+    });
+}
+
+extern "C" fn row_height(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let s = store::settings();
+        small(ui, &format!("Height {}%", s.standings_y));
         if small_button(ui, "Up") {
             store::update_settings(|x| x.standings_y = x.standings_y.saturating_sub(10));
         }

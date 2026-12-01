@@ -27,6 +27,7 @@ fn main() {
     fin.sort_by_key(|r| r.finish_order);
     println!("finish order (horse numbers): {:?}", fin.iter().map(|r| r.gate).collect::<Vec<_>>());
     let mut settings = bunnycast::store::Settings::default();
+    settings.players_first = std::env::var("BC_PLAYERS_FIRST").is_ok();
     // BC_NOTES="Player=Team 3;Other=Team 1" shows notes like the roster would
     for pair in std::env::var("BC_NOTES").unwrap_or_default().split(';').filter(|p| p.contains('=')) {
         let (k, v) = pair.split_once('=').unwrap();

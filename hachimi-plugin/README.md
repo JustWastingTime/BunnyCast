@@ -38,7 +38,7 @@ If it's running, the plugin also keeps the OBS overlay in step with the game.
   game to start" in a race, press **Start race clock now**)
 - **Show overlay in game**
 - **Show:** Standings, Tracker, Gaps (to the runner ahead: metres while racing,
-  seconds at the finish), Running style (FRONT / PACE / LATE / END tag),
+  seconds at the finish), Running style (an icon: four arrows, the lit one shows End / Late / Pace / Front),
   Highlights, Players first (player name as the main line, uma under it)
 - **Layout:** Right side, Size, standings Height, Opacity
 - **Teams:** opens the team manager. Every player from your races is saved

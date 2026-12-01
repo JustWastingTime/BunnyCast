@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
-const MIN_SPAN: f64 = 24.0;
+const MIN_SPAN: f64 = 40.0;
 /// Tracker size at 1080p (it may cover the game's commentary line).
 /// The tracker runs edge to edge, lined up with the standings box (40px in from the sides).
 const TRACK_SIDE: f32 = 40.0;
@@ -18,6 +18,9 @@ const TRACK_BOTTOM: f32 = 20.0;
 const DOT_R: f32 = 20.0;
 /// Metres past the line where finished runners stay on the tracker.
 const PAST_GOAL: f64 = 4.0;
+/// Where the start line sits at the start, and where the goal settles (fraction of the width).
+const START_AT: f64 = 0.03;
+const GOAL_AT: f64 = 0.8;
 
 #[derive(Clone, Default)]
 pub struct Runner {
@@ -502,8 +505,8 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
             };
             (r.name.clone(), second)
         };
-        let style_tag = if o.look.style && !r.style.is_empty() { r.style.to_uppercase() } else { String::new() };
-        let has_second = !second.is_empty() || !team_note.is_empty() || !style_tag.is_empty();
+        let style_tag = if o.look.style { style_icon_kind(&r.style) } else { None };
+        let has_second = !second.is_empty() || !team_note.is_empty() || style_tag.is_some();
         let name_y = if has_second { mid - 8.0 * k } else { mid };
         let main_c = if r.finished { muted() } else { TEXT };
         let main = elide(painter, &main, bold(15.0 * k), max_w);
@@ -514,9 +517,9 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
             let pad = 5.0 * k;
             // tags first (they always show in full), the name gives way
             let tag = (!team_note.is_empty()).then(|| painter.layout_no_wrap(elide(painter, &team_note, bold(11.0 * k), max_w * 0.6), bold(11.0 * k), dark));
-            let sty = (!style_tag.is_empty()).then(|| painter.layout_no_wrap(style_tag.clone(), bold(9.5 * k), muted()));
+            let sty = style_tag;
             let tag_w = tag.as_ref().map(|g| g.size().x + pad * 2.0 + 5.0 * k).unwrap_or(0.0);
-            let sty_w = sty.as_ref().map(|g| g.size().x + pad * 1.6 + 5.0 * k).unwrap_or(0.0);
+            let sty_w = if sty.is_some() { 22.0 * k } else { 0.0 };
             let sec_font = bold(12.5 * k);
             let sec_c = if r.finished { muted() } else { SUBTEXT };
             let second = elide(painter, &second, sec_font.clone(), (max_w - tag_w - sty_w).max(0.0));
@@ -530,10 +533,8 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
                 painter.galley(tr.center() - g.size() / 2.0, g, dark);
                 x = tr.max.x + 5.0 * k;
             }
-            if let Some(g) = sty {
-                let tr = Rect::from_min_size(Pos2::new(x, y - 7.0 * k), Vec2::new(g.size().x + pad * 1.6, 14.0 * k));
-                painter.rect_stroke(tr, CornerRadius::same((3.0 * k) as u8), Stroke::new(1.0, Color32::from_white_alpha(60)), StrokeKind::Inside);
-                painter.galley(tr.center() - g.size() / 2.0, g, muted());
+            if let Some((lit, col)) = sty {
+                style_icon(painter, Pos2::new(x + 8.5 * k, y), 8.5 * k, lit, col);
             }
         }
         let mv = o.moves.get(&r.id).map(|&(n, at)| (n, at.elapsed().as_secs_f32())).filter(|&(n, age)| n != 0 && age < MOVE_SHOW);
@@ -560,6 +561,32 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
     }
     let live: std::collections::HashSet<&String> = o.ranking.iter().map(|r| &r.id).collect();
     o.row_y.retain(|id, _| live.contains(id));
+}
+
+/// Running style as an icon: four arrows, the lit one shows where they run
+/// (End = back, then Late, Pace, Front), in that style's colour.
+fn style_icon_kind(style: &str) -> Option<(usize, Color32)> {
+    Some(match style {
+        "End" => (0, Color32::from_rgb(0xf0, 0x7d, 0x1a)),
+        "Late" => (1, Color32::from_rgb(0xf2, 0xb8, 0x0c)),
+        "Pace" => (2, Color32::from_rgb(0x3d, 0xc0, 0x3a)),
+        "Front" => (3, Color32::from_rgb(0x3a, 0x8d, 0xea)),
+        "Runaway" => (3, Color32::from_rgb(0xe0, 0x3a, 0x5a)),
+        _ => return None,
+    })
+}
+
+fn style_icon(painter: &egui::Painter, c: Pos2, r: f32, lit: usize, col: Color32) {
+    painter.circle_filled(c, r, Color32::WHITE);
+    painter.circle_stroke(c, r - r * 0.09, Stroke::new(r * 0.18, col));
+    let (w, h) = (r * 0.34, r * 0.72);
+    let x0 = c.x - w * 2.0 - r * 0.04;
+    for i in 0..4 {
+        let x = x0 + i as f32 * w;
+        let pts = vec![Pos2::new(x, c.y - h / 2.0), Pos2::new(x + w * 0.95, c.y), Pos2::new(x, c.y + h / 2.0)];
+        let fill = if i == lit { col } else { Color32::from_rgb(0xa8, 0xab, 0xb3) };
+        painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
+    }
 }
 
 /// A white "!" tag above the runner's circle, clear of the team ring.
@@ -639,10 +666,15 @@ fn draw_tracker(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, pa
         lo = lo.min(d_total);
         hi = hi.max(d_total);
     }
-    let span = MIN_SPAN.max((hi - lo) * 1.18);
-    // keep the start line at the left edge, so the field starts there and runs right
-    // and the goal line never goes further left than near the right edge
-    let mid = ((hi + lo) / 2.0 + span * 0.04).max(span / 2.0 - span * 0.03).min(d_total + PAST_GOAL + 2.0 - span / 2.0);
+    // the leader runs at GOAL_AT of the width with the field behind, so they
+    // come in from the left and move right, like the race itself
+    let span = MIN_SPAN.max((hi - lo) / (GOAL_AT - START_AT - 0.02));
+    // The start line stays pinned to the left edge until the field leaves it, and
+    // the goal comes in from the right and then stays put at GOAL_AT of the width
+    // (however the zoom changes as slow runners come in). Applied to the eased
+    // view too, so neither line ever drifts.
+    let pin = |m: f64, s: f64| m.max(s * (0.5 - START_AT)).min(d_total - s * (GOAL_AT - 0.5));
+    let mid = pin(hi - span * (GOAL_AT - 0.5), span);
     let (vf, vt) = match o.view {
         None => (mid - span / 2.0, mid + span / 2.0),
         Some((f, t)) => {
@@ -651,6 +683,7 @@ fn draw_tracker(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, pa
             let cm = cm + o.view_target_mid.map(|p| mid - p).filter(|d| d.abs() < 20.0).unwrap_or(0.0);
             let nm = cm + (mid - cm) * (1.0 - (-dt * 5.0).exp());
             let ns = cs + (span - cs) * (1.0 - (-dt * 1.5).exp());
+            let nm = pin(nm, ns);
             (nm - ns / 2.0, nm + ns / 2.0)
         }
     };

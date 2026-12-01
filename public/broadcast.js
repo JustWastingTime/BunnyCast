@@ -96,7 +96,7 @@
   // The visible window follows the pack: it always spans from the last runner to the
   // leader (plus padding), never narrower than MIN_SPAN metres, and eases between sizes
   // so the zoom feels like a camera, not a jump.
-  const MIN_SPAN = 24;
+  const MIN_SPAN = 40;
   const view = { from: 0, to: MIN_SPAN, ready: false };
 
   // ---- smooth motion ----
@@ -188,10 +188,14 @@
       lo = Math.min(lo, D);
       hi = Math.max(hi, D);
     }
-    const span = Math.max(MIN_SPAN, (hi - lo) * 1.18);
+    // the leader runs at 80% of the width with the field behind, so they come in from the left and move right
+    const span = Math.max(MIN_SPAN, (hi - lo) / 0.75);
     // a touch of room ahead of the leader; the start line stays at the left edge, so the field starts there
     // and the goal line never goes further left than near the right edge
-    const mid = Math.min(Math.max((hi + lo) / 2 + span * 0.04, span / 2 - span * 0.03), D + PAST_GOAL + 2 - span / 2);
+    // the start line stays pinned left until the field leaves it; the goal comes in
+    // from the right and then stays at 80% of the width, whatever the zoom does
+    const pin = (m, sp) => Math.min(Math.max(m, sp * (0.5 - 0.03)), D - sp * (0.8 - 0.5));
+    const mid = pin(hi - span * 0.3, span);
     const target = { from: mid - span / 2, to: mid + span / 2 };
     if (!view.ready) Object.assign(view, target, { ready: true });
     // ease like a camera: frame-rate independent, and the span changes slower than the pan
@@ -204,8 +208,9 @@
     const curMid = (view.from + view.to) / 2 + follow, curSpan = view.to - view.from;
     const nMid = curMid + (tMid - curMid) * kPan;
     const nSpan = curSpan + (tSpan - curSpan) * kZoom;
-    view.from = nMid - nSpan / 2;
-    view.to = nMid + nSpan / 2;
+    const pMid = pin(nMid, nSpan);
+    view.from = pMid - nSpan / 2;
+    view.to = pMid + nSpan / 2;
 
     const w = $('track').clientWidth;
     const h = $('track').clientHeight;

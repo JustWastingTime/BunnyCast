@@ -50,7 +50,9 @@ If it's running, the plugin also keeps the OBS overlay in step with the game.
 - **Game UI:** **Hide game UI during races** hides the game's UI when the gates
   open and shows it again once everyone has finished (for the win/lose scene).
   **Hide/show now** toggles it by hand. Both press Hachimi's own hide-UI key, so
-  Hachimi's **Hide ingame UI hotkey** setting must be on.
+  Hachimi's **Hide ingame UI hotkey** setting must be on. After each ult
+  cut-in, BunnyCast quickly shows and re-hides the UI (a split-second flicker),
+  because a cut-in with the UI hidden leaves the skill popups small and centred.
 
 **Highlights:** the race file already knows what happens next. A white "!" pops
 up over a runner who will gain 3+ places in the next 6 seconds, or 2+ places

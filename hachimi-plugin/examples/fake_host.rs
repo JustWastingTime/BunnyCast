@@ -65,6 +65,7 @@ unsafe extern "C" fn get_class(_i: *const c_void, _ns: *const c_char, n: *const 
         "RaceHorseManagerReplay" => class(REPLAY_MANAGER),
         "RaceSimulateReader" => class(READER),
         "Object" => class(UNITY_OBJECT),
+        "RaceManagerReplayBase" => class(REPLAY_BASE),
         _ => null_mut(),
     }
 }
@@ -95,9 +96,25 @@ unsafe extern "C" fn object_get_class(o: *mut c_void) -> *mut c_void {
     (*(o as *mut Obj)).class
 }
 const RACE_MANAGER_SUBCLASS: usize = 5;
+const REPLAY_BASE: usize = 6;
+// a skill cut-in is playing (read through the game's IsPlayingCutIn getter)
+static CUTIN_FAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+unsafe extern "C" fn is_playing_cutin(this: *mut c_void, _m: *mut c_void) -> bool {
+    assert_eq!((*(this as *mut Obj)).class, class(RACE_MANAGER_SUBCLASS));
+    CUTIN_FAKE.load(Ordering::Acquire)
+}
+// a MethodInfo starts with its code pointer
+static CUTIN_METHOD: [unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool; 1] = [is_playing_cutin];
+unsafe extern "C" fn get_method_from_name(k: *mut c_void, n: *const c_char, args: c_int) -> *mut c_void {
+    if k == class(REPLAY_BASE) && s(n) == "get_IsPlayingCutIn" && args == 0 {
+        CUTIN_METHOD.as_ptr() as *mut c_void
+    } else {
+        null_mut()
+    }
+}
 unsafe extern "C" fn is_assignable(k: *mut c_void, o: *mut c_void) -> bool {
     // the live instance is a subclass of RaceManager, like in the real game
-    k == o || (k == class(RACE_MANAGER) && o == class(RACE_MANAGER_SUBCLASS))
+    k == o || ((k == class(RACE_MANAGER) || k == class(REPLAY_BASE)) && o == class(RACE_MANAGER_SUBCLASS))
 }
 unsafe extern "C" fn class_get_fields(k: *mut c_void, iter: *mut *mut c_void) -> *mut c_void {
     // RaceManager has one static field of type RaceManager
@@ -147,6 +164,7 @@ unsafe extern "C" fn resolve_symbol(n: *const c_char) -> *mut c_void {
         "il2cpp_domain_get" => domain_get as _,
         "il2cpp_thread_attach" => thread_attach as _,
         "il2cpp_thread_detach" => thread_detach as _,
+        "il2cpp_class_get_method_from_name" => get_method_from_name as _,
         _ => null_mut(),
     }
 }
@@ -352,6 +370,11 @@ fn main() {
     std::thread::sleep(Duration::from_millis(400)); // let the post land
 
     // pause in game for 1.5s
+    println!("SCENE ult cut-in");
+    CUTIN_FAKE.store(true, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(700));
+    CUTIN_FAKE.store(false, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(700));
     println!("SCENE game paused");
     std::thread::sleep(Duration::from_millis(1500));
     println!("GAME_T {:.2}", f32::from_bits(GAME_T.load(Ordering::Acquire)));

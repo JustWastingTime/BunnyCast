@@ -33,6 +33,8 @@ pub struct Settings {
     pub changes: bool,
     /// gap to the runner ahead on each standings row
     pub gaps: bool,
+    /// flag runners about to make a big move on the tracker
+    pub highlights: bool,
     pub right: bool,
     pub standings_y: u32, // percent: 0 top, 50 middle, 100 bottom
     pub scale: u32,   // percent
@@ -55,6 +57,7 @@ impl Default for Settings {
             subline: true,
             changes: true,
             gaps: true,
+            highlights: true,
             right: false,
             standings_y: 50,
             scale: 100,
@@ -86,6 +89,7 @@ pub fn load_settings(hachimi_dir: Option<&Path>) {
         s.subline = b("subline", s.subline);
         s.changes = b("changes", s.changes);
         s.gaps = b("gaps", s.gaps);
+        s.highlights = b("highlights", s.highlights);
         s.right = v["side"].as_str() == Some("right");
         s.standings_y = v["standingsY"].as_u64().unwrap_or(50).min(100) as u32;
         s.scale = v["scale"].as_u64().unwrap_or(100).clamp(50, 200) as u32;
@@ -136,6 +140,7 @@ fn save_settings() {
         "subline": s.subline,
         "changes": s.changes,
         "gaps": s.gaps,
+        "highlights": s.highlights,
         "side": if s.right { "right" } else { "left" },
         "standingsY": s.standings_y,
         "scale": s.scale,

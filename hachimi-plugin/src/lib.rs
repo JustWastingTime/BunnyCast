@@ -758,6 +758,10 @@ extern "C" fn row_parts(ui: *mut c_void, _: *mut c_void) {
         if checkbox(ui, "Gaps", &mut g) {
             store::update_settings(|x| x.gaps = g);
         }
+        let mut h = s.highlights;
+        if checkbox(ui, "Highlights", &mut h) {
+            store::update_settings(|x| x.highlights = h);
+        }
     });
 }
 

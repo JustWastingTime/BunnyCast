@@ -35,7 +35,7 @@ If it's running, the plugin also keeps the OBS overlay in step with the game.
 ## The Hachimi menu
 
 - The race file that's loaded, and the race clock
-- **Show overlay in game**, **Standings**, **Tracker**, **Right side**, **Gaps** (the gap to the runner ahead: metres while racing, seconds at the finish)
+- **Show overlay in game**, **Standings**, **Tracker**, **Right side**, **Gaps** (the gap to the runner ahead: metres while racing, seconds at the finish), **Highlights** (a "!" on the tracker over a runner who is about to gain 2+ places in the next 4 seconds; the race file knows what comes next)
 - **Size**, standings **Height** (Up/Down; 50% is centred above the tracker) and **Opacity**
 - **Hide/show game UI**: presses Hachimi's own hide-UI key for you. It only works
   when Hachimi's **Hide ingame UI hotkey** setting is on; the menu says so when it's off.

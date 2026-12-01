@@ -11,8 +11,9 @@ use std::time::Instant;
 
 const MIN_SPAN: f64 = 24.0;
 /// Tracker size at 1080p (it may cover the game's commentary line).
-const TRACK_W: f32 = 1800.0;
-const TRACK_H: f32 = 180.0;
+/// The tracker runs edge to edge, lined up with the standings box (40px in from the sides).
+const TRACK_SIDE: f32 = 40.0;
+const TRACK_H: f32 = 200.0;
 const TRACK_BOTTOM: f32 = 20.0;
 const DOT_R: f32 = 20.0;
 /// Metres past the line where finished runners stay on the tracker.
@@ -49,6 +50,7 @@ pub struct Look {
     pub subline: bool,
     pub changes: bool,
     pub gaps: bool,
+    pub highlights: bool,
     pub labels: HashMap<String, String>,
     pub teams: Vec<String>,
 }
@@ -75,6 +77,14 @@ pub struct Overlay {
     /// last rank seen per runner, and a recent move: (net places gained, when)
     last_rank: HashMap<String, i64>,
     moves: HashMap<String, (i64, Instant)>,
+    /// the race clock's furthest point, whether everyone has finished, and
+    /// whether the overlay is done for this race (see draw_race)
+    peak_t: f32,
+    done: bool,
+    ended: bool,
+    stopped_since: Option<Instant>,
+    /// runners about to make a big move (Highlights): id -> shown until
+    highlight: HashMap<String, Instant>,
 }
 
 /// How long a ▲/▼ stays up after a position change, and how long it fades.
@@ -82,6 +92,14 @@ const MOVE_SHOW: f32 = 2.5;
 const MOVE_FADE: f32 = 0.6;
 /// Race seconds after the gates open before ▲/▼ start (the break reshuffles everyone).
 const SETTLE_T: f32 = 5.0;
+/// Seconds the final result stays up once the race clock stops after the finish.
+const END_HOLD: f32 = 8.0;
+/// Highlights: look this many race seconds ahead, flag a gain of this many places.
+const HIGHLIGHT_AHEAD: f32 = 4.0;
+const HIGHLIGHT_GAIN: i64 = 2;
+fn running_phase(t: f32, running: bool) -> bool {
+    t > 0.0 || running
+}
 
 pub static OVERLAY: Mutex<Option<Overlay>> = Mutex::new(None);
 
@@ -107,6 +125,7 @@ fn look_from(st: &crate::store::Settings) -> Look {
         subline: st.subline,
         changes: st.changes,
         gaps: st.gaps,
+        highlights: st.highlights,
         labels: st.labels.iter().cloned().collect(),
         teams: st.teams.clone(),
     }
@@ -138,6 +157,33 @@ pub fn draw_race(ctx: &egui::Context, size: Vec2, race: &crate::race::Race, key:
     let now = Instant::now();
     let dt = o.last_frame.map(|l| (now - l).as_secs_f64().min(0.1)).unwrap_or(0.0);
     o.last_frame = Some(now);
+    // After everyone has finished, the overlay never goes back in time: a skip
+    // or the results screen can leave the game's clock behind or frozen. It
+    // shows the final result, then fades out once the clock jumps back or has
+    // stood still for END_HOLD seconds. A fresh run from the start (a replay)
+    // brings it back.
+    if o.ended && running && game_t < 5.0 {
+        o.ended = false;
+        o.done = false;
+        o.peak_t = 0.0;
+        o.render_t = None;
+    }
+    let last_finish = race.runners.iter().map(|r| r.finish_time).filter(|f| f.is_finite()).fold(0.0f32, f32::max);
+    if !o.done && last_finish > 0.0 && game_t >= last_finish {
+        o.done = true;
+    }
+    if o.done {
+        if game_t < o.peak_t - 1.0 {
+            o.ended = true;
+        }
+        if running && game_t >= o.peak_t {
+            o.stopped_since = None;
+        } else if o.stopped_since.get_or_insert(now).elapsed().as_secs_f32() > END_HOLD {
+            o.ended = true;
+        }
+    }
+    o.peak_t = o.peak_t.max(game_t);
+    let game_t = if o.done { o.peak_t } else { game_t };
     let t = render_clock(o, game_t, running, age, dt).clamp(0.0, race.duration as f64) as f32;
 
     o.look = look_from(st);
@@ -146,6 +192,25 @@ pub fn draw_race(ctx: &egui::Context, size: Vec2, race: &crate::race::Race, key:
     o.race_meta = race.meta.clone();
     o.distance = race.distance as f64;
     let views = race.view_at(t);
+    // Highlights: the race file knows what happens next. Flag runners who will
+    // gain HIGHLIGHT_GAIN+ places in the next HIGHLIGHT_AHEAD seconds.
+    if o.look.highlights && running_phase(t, running) && t >= SETTLE_T && t + 0.5 < race.duration {
+        let future = race.view_at((t + HIGHLIGHT_AHEAD).min(race.duration));
+        let mut gains: Vec<(usize, i64)> = views
+            .iter()
+            .filter(|v| !v.finished)
+            .filter_map(|v| future.iter().find(|f| f.idx == v.idx).map(|f| (v.idx, v.rank - f.rank)))
+            .filter(|&(_, g)| g >= HIGHLIGHT_GAIN)
+            .collect();
+        gains.sort_by(|a, b| b.1.cmp(&a.1));
+        for (idx, _) in gains.into_iter().take(2) {
+            o.highlight.insert(idx.to_string(), now + std::time::Duration::from_secs_f32(HIGHLIGHT_AHEAD));
+        }
+    }
+    if !o.look.highlights || t < SETTLE_T {
+        o.highlight.clear();
+    }
+    o.highlight.retain(|id, until| *until > now && views.iter().any(|v| v.idx.to_string() == *id && !v.finished));
     o.phase = if t <= 0.0 && !running {
         "gate".into()
     } else if views.iter().all(|v| v.finished) || t >= race.duration {
@@ -180,7 +245,7 @@ pub fn draw_race(ctx: &egui::Context, size: Vec2, race: &crate::race::Race, key:
         .collect();
 
     // hidden in the lineup, fades in when the gates open
-    let target = if o.phase == "gate" { 0.0 } else { 1.0 };
+    let target = if o.phase == "gate" || o.ended { 0.0 } else { 1.0 };
     o.alpha += (target - o.alpha) * (1.0 - (-dt * 4.0).exp()) as f32;
     if (o.alpha - target).abs() < 0.01 {
         o.alpha = target;
@@ -451,6 +516,17 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
     o.row_y.retain(|id, _| live.contains(id));
 }
 
+/// A white "!" tag above the runner's circle, clear of the team ring.
+fn highlight_badge(painter: &egui::Painter, c: Pos2, k: f32) {
+    let pulse = ((START.get_or_init(Instant::now).elapsed().as_secs_f32() * 6.0).sin() * 0.5 + 0.5) * 2.0 * k;
+    let b = Pos2::new(c.x + DOT_R * 0.8 * k, c.y - DOT_R * 1.05 * k - pulse);
+    let r = 10.0 * k;
+    painter.circle_filled(b, r + 1.5 * k, Color32::from_black_alpha(90));
+    painter.circle_filled(b, r, Color32::WHITE);
+    painter.text(b, Align2::CENTER_CENTER, "!", bold(15.0 * k), Color32::from_rgb(0xe1, 0x1d, 0x48));
+}
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
 fn nice_step(span: f64) -> f64 {
     for st in [5.0, 10.0, 25.0, 50.0, 100.0, 200.0, 400.0] {
         if span / st <= 6.0 {
@@ -461,7 +537,7 @@ fn nice_step(span: f64) -> f64 {
 }
 
 fn draw_tracker(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, panel: Color32, dt: f64, pos: &HashMap<String, (f64, Option<f64>)>) {
-    let w = (TRACK_W * k).min(size.x - 20.0 * k);
+    let w = size.x - 2.0 * TRACK_SIDE * k;
     let h = TRACK_H * k;
     let rect = Rect::from_min_size(Pos2::new((size.x - w) / 2.0, size.y - TRACK_BOTTOM * k - h), Vec2::new(w, h));
     // the info box text was laid out for a 132px-tall bar: centre it in this one
@@ -583,6 +659,7 @@ fn draw_tracker(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, pa
     let lead_id = o.ranking.first().map(|r| r.id.clone());
     let mut order: Vec<&(&Runner, f64, Option<f64>)> = ds.iter().collect();
     order.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut flagged: Vec<Pos2> = Vec::new();
     for (r, d, lane) in order {
         let lane = match lane {
             Some(l) => (l / o.lane_scale).min(1.0) as f32,
@@ -598,7 +675,14 @@ fn draw_tracker(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, pa
             clip.circle_filled(c, DOT_R * k, Color32::from_rgba_unmultiplied(14, 16, 24, 110));
         } else {
             num_badge(&clip, c, DOT_R * k, r, 18.0 * k, ring);
+            if o.highlight.contains_key(&r.id) {
+                flagged.push(c);
+            }
         }
+    }
+    // on top of everyone, so a "!" is never hidden behind another runner
+    for c in flagged {
+        highlight_badge(&clip, c, k);
     }
 }
 
@@ -636,4 +720,9 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Proportional, prop);
     fonts.families.insert(FontFamily::Name("bold".into()), boldf);
     ctx.set_fonts(fonts);
+}
+
+/// How visible the in-game overlay is right now (0 hidden .. 1 shown); for tests.
+pub fn visibility() -> f32 {
+    OVERLAY.lock().unwrap().as_ref().map(|o| o.alpha).unwrap_or(0.0)
 }

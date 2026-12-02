@@ -166,7 +166,8 @@ pub fn parse(text: &str) -> Result<Race, String> {
             let p = s + 4 + h * hf;
             let lane = u16_at(&buf, p + 4);
             lane_max = lane_max.max(lane);
-            hs.push((f32_at(&buf, p), lane));
+            let d = f32_at(&buf, p);
+            hs.push((if d.is_finite() { d } else { 0.0 }, lane));
         }
         raw.push(hs);
         r.o = s + fs;
@@ -175,10 +176,11 @@ pub fn parse(text: &str) -> Result<Race, String> {
     r.skip_padding()?;
     let mut results = Vec::with_capacity(hn);
     for _ in 0..hn {
-        r.need(horse_result.max(31) as usize)?;
+        let size = horse_result.max(31) as usize;
+        r.need(size)?;
         let p = r.o;
         results.push((i32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) as i64, f32_at(&buf, p + 27)));
-        r.o = p + horse_result as usize;
+        r.o = p + size;
     }
 
     let horses = json["raceHorse"].as_array().cloned().unwrap_or_default();
@@ -208,7 +210,7 @@ pub fn parse(text: &str) -> Result<Race, String> {
     }
 
     let course = &json["raceCourseSet"];
-    let distance = course["distance"].as_f64().or(json["phaseCalculator"]["courseDistance"].as_f64()).unwrap_or(2000.0) as f32;
+    let distance = course["distance"].as_f64().or(json["phaseCalculator"]["courseDistance"].as_f64()).filter(|d| d.is_finite() && *d > 0.0).unwrap_or(2000.0) as f32;
     let race_type = json["raceType"].as_str().filter(|t| *t != "None").unwrap_or("Race");
     let dist_type = json["courseDistanceType"].as_str().map(str::to_string).unwrap_or_else(|| format!("{distance}m"));
     let track = TRACKS.iter().find(|(id, _)| Some(*id) == course["raceTrackId"].as_i64()).map(|x| x.1).unwrap_or("");
@@ -266,11 +268,8 @@ impl Race {
             (true, true) => self.runners[x.idx].finish_order.cmp(&self.runners[y.idx].finish_order),
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
-            _ => y
-                .distance
-                .partial_cmp(&x.distance)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(self.runners[x.idx].gate.cmp(&self.runners[y.idx].gate)),
+            // total_cmp: a strict order even for odd values (sort panics without one)
+            _ => y.distance.total_cmp(&x.distance).then(self.runners[x.idx].gate.cmp(&self.runners[y.idx].gate)),
         });
         for (i, x) in v.iter_mut().enumerate() {
             x.rank = i as i64 + 1;

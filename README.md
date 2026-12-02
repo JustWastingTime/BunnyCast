@@ -95,7 +95,14 @@ example career races if you turned those off.
 - It doesn't write game memory. It reads a few fields (`RaceManager` →
   `_horseManager` → `_reader` → `_curTime`) and calls one read-only getter
   (`RaceManagerReplayBase.IsPlayingCutIn`, the same one Hachimi uses for its race
-  slider) on the game's main thread through Hachimi's plugin API.
+  slider) on the game's main thread through Hachimi's plugin API. That getter is
+  only called while it hid the game UI during a race, to tidy the UI after an ult.
+- Game UI hiding only happens for races it has a matching race file for. A race
+  it doesn't know (say, a new kind of race horseACT didn't save) is left alone.
+- **Safe mode:** if the game closed while a race was on screen, the next session
+  starts in safe mode: no UI hiding, no ult skip, no calls into game code (the
+  overlay still works). The menu says so; restart the game or press
+  **Leave safe mode** to go back to normal.
 - **No network use at all.** It only reads horseACT's race files on your PC.
 - Hide game UI just presses Hachimi's own hide-UI key for you.
 

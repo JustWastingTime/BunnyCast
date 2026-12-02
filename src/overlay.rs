@@ -739,7 +739,7 @@ fn draw_tracker(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, pa
     let (top, bottom) = (track.min.y + 36.0 * k, track.max.y - 34.0 * k);
     let lead_id = o.ranking.first().map(|r| r.id.clone());
     let mut order: Vec<&(&Runner, f64, Option<f64>)> = ds.iter().collect();
-    order.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    order.sort_by(|a, b| a.1.total_cmp(&b.1));
     let mut flagged: Vec<Pos2> = Vec::new();
     for (r, d, lane) in order {
         let lane = match lane {

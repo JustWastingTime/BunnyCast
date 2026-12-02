@@ -71,8 +71,9 @@ pub fn skipped() -> usize {
 /// Install the hooks if the setting is on and they aren't in yet. Both must
 /// land, or neither is used (a half-installed skip would look broken).
 pub fn sync() {
-    ENABLED.store(crate::store::settings().skip_cutins && installed(), Ordering::Release);
-    if installed() || failed() || !crate::store::settings().skip_cutins {
+    let want = crate::store::settings().skip_cutins && !crate::safe_mode();
+    ENABLED.store(want && installed(), Ordering::Release);
+    if installed() || failed() || !want {
         return;
     }
     let ok = unsafe { install() };

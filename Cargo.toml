@@ -1,6 +1,6 @@
 [package]
 name = "bunnycast"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "BunnyCast: an in-game race overlay for Umamusume, as a Hachimi-Edge plugin."
 license = "MIT"

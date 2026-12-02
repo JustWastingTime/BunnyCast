@@ -235,6 +235,7 @@ pub extern "C" fn hachimi_init_v3(get_api: GetApiFn, version: i32) -> InitResult
 
         let dir = a.get_base_dir.map(|f| unsafe { f() }).filter(|p| !p.is_null()).map(|p| std::path::PathBuf::from(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()));
         let _ = HACHIMI_DIR.set(dir.clone());
+        check_race_flag();
         store::load_settings(dir.as_deref());
         let _ = std::thread::Builder::new().name("bunnycast-files".into()).spawn(move || store::watch(dir));
         let _ = START.get_or_init(Instant::now);
@@ -246,11 +247,11 @@ pub extern "C" fn hachimi_init_v3(get_api: GetApiFn, version: i32) -> InitResult
     });
     match ok {
         Ok(true) => {
-            log(if store::settings().skip_cutins {
-                "BunnyCast plugin loaded (ult skip is ON: hooks the cut-in queue once the game is up)"
-            } else {
-                "BunnyCast plugin loaded (no hooks)"
-            });
+            log(&format!(
+                "BunnyCast {} plugin loaded ({})",
+                env!("CARGO_PKG_VERSION"),
+                if store::settings().skip_cutins { "ult skip is ON: hooks the cut-in queue once the game is up" } else { "no hooks" }
+            ));
             InitResult::Ok
         }
         _ => InitResult::Error,
@@ -288,6 +289,49 @@ static START: OnceLock<Instant> = OnceLock::new();
 /// When the current race appeared on screen.
 static RACE_SEEN_AT: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
 static HACHIMI_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+/// The race scene is up (a live RaceManager), from the last sample.
+static RACE_SCENE: AtomicBool = AtomicBool::new(false);
+
+// ---------------------------------------------------------------------------
+// Safe mode: if the game closed while a race was on screen last time (a crash,
+// most likely), this session leaves the game alone: no ult skip hook, no game
+// UI hiding, no calls into game code. Only the overlay (our own drawing) and
+// the read-only race clock stay on. Reset by restarting the game, or from the menu.
+// ---------------------------------------------------------------------------
+
+static SAFE_MODE: AtomicBool = AtomicBool::new(false);
+static SAFE_NOTICE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn safe_mode() -> bool {
+    SAFE_MODE.load(Ordering::Acquire)
+}
+
+fn race_flag_path() -> Option<std::path::PathBuf> {
+    HACHIMI_DIR.get()?.as_ref().map(|d| d.join("bunnycast-in-race.flag"))
+}
+
+/// Called once at load: was the game closed mid-race last time?
+fn check_race_flag() {
+    let Some(p) = race_flag_path() else { return };
+    if let Ok(what) = std::fs::read_to_string(&p) {
+        let _ = std::fs::remove_file(&p);
+        SAFE_MODE.store(true, Ordering::Release);
+        SAFE_NOTICE.store(true, Ordering::Release);
+        log(&format!("the game closed during a race last time ({}); safe mode on for this session", what.trim()));
+    }
+}
+
+/// Marks (or clears) "a race is on screen" on disk, so a crash during a race
+/// is noticed on the next start.
+fn set_race_flag(on: bool) {
+    let Some(p) = race_flag_path() else { return };
+    if on {
+        let file = store::CURRENT.lock().map(|c| c.as_ref().map(|l| l.file.clone()).unwrap_or_default()).unwrap_or_default();
+        let _ = std::fs::write(&p, format!("race file: {}", if file.is_empty() { "none" } else { &file }));
+    } else {
+        let _ = std::fs::remove_file(&p);
+    }
+}
 
 fn ms_now() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -381,6 +425,7 @@ struct Race {
     f_reader: *mut c_void,        // RaceHorseManagerReplay._reader
     f_cur_time: *mut c_void,      // RaceSimulateReader._curTime
     f_cached_ptr: *mut c_void,    // UnityEngine.Object.m_CachedPtr (0 = destroyed)
+    reader: *mut c_void,          // RaceSimulateReader class
     /// RaceManagerReplayBase and its IsPlayingCutIn getter (a plain read, the
     /// same one Hachimi uses to pause its race slider during cut-ins)
     cutin: Option<(*mut c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool)>,
@@ -485,6 +530,7 @@ unsafe fn init_race() -> Option<Race> {
         il,
         race_manager,
         replay_manager,
+        reader,
     };
     if r.f_instance.is_null() || r.f_horse_manager.is_null() || r.f_reader.is_null() || r.f_cur_time.is_null() {
         log(&format!(
@@ -574,7 +620,8 @@ unsafe fn sample_inner() {
                 if (r.il.class_is_assignable_from)(r.replay_manager, (r.il.object_get_class)(hm)) {
                     state = 5;
                     let reader = read_obj(hm, r.f_reader);
-                    if !reader.is_null() {
+                    // only read _curTime from the reader we know (a new race mode could use another one)
+                    if !reader.is_null() && (r.il.class_is_assignable_from)(r.reader, (r.il.object_get_class)(reader)) {
                         if let Some(f) = api().get_field_value {
                             f(reader, r.f_cur_time, &mut t as *mut f32 as *mut c_void);
                         }
@@ -584,7 +631,12 @@ unsafe fn sample_inner() {
                     }
                 }
             }
-            if let Some((k, m, f)) = r.cutin {
+            // This is the only call into game code (everything else is a field
+            // read). A game exception can't be caught from here and would take
+            // the game down, so only call it when it's needed (we hid the game
+            // UI and must refresh it after an ult) and the race is fully up.
+            let need_cutin = state == 6 && !safe_mode() && UI_HIDDEN.load(Ordering::Acquire) && AUTO_HIDDEN.load(Ordering::Acquire);
+            if let (true, Some((k, m, f))) = (need_cutin, r.cutin) {
                 if (r.il.class_is_assignable_from)(k, (r.il.object_get_class)(rm)) {
                     let on = f(rm, m);
                     CUTIN.store(on, Ordering::Release);
@@ -595,6 +647,7 @@ unsafe fn sample_inner() {
             }
         }
     }
+    RACE_SCENE.store(state >= 3, Ordering::Release);
     let prev_state = CLOCK_STATE.swap(state, Ordering::AcqRel);
     if prev_state != state {
         log(&format!("race clock: {}", clock_state_text()));
@@ -680,6 +733,7 @@ fn request_sample() {
 fn worker() {
     let mut pending_since: Option<Instant> = None;
     let mut was_in_race = false;
+    let mut was_scene = false;
     let mut last_cfg = Instant::now() - Duration::from_secs(10);
     loop {
         std::thread::sleep(Duration::from_millis(50));
@@ -699,6 +753,14 @@ fn worker() {
             if last_cfg.elapsed() > Duration::from_secs(2) {
                 last_cfg = Instant::now();
                 HIDE_UI_READY.store(hide_ui_hotkey().0, Ordering::Release);
+            }
+            if GAME_READY.load(Ordering::Acquire) && SAFE_NOTICE.swap(false, Ordering::AcqRel) {
+                notify("BunnyCast: the game closed during a race last time. Safe mode is on (no UI hiding or ult skip) until you restart.");
+            }
+            let scene = RACE_SCENE.load(Ordering::Acquire);
+            if scene != was_scene {
+                set_race_flag(scene);
+                was_scene = scene;
             }
             let in_race = IN_RACE.load(Ordering::Acquire);
             if in_race && !was_in_race {
@@ -763,7 +825,7 @@ fn short(s: &str, max: usize) -> String {
 unsafe fn draw_menu(ui: *mut c_void) {
     let a = api();
     if let Some(f) = a.ui_heading {
-        f(ui, cstr("BunnyCast").as_ptr());
+        f(ui, cstr(concat!("BunnyCast ", env!("CARGO_PKG_VERSION"))).as_ptr());
     }
     let loaded = store::CURRENT.lock().unwrap().clone();
     let in_race = IN_RACE.load(Ordering::Acquire);
@@ -792,6 +854,15 @@ unsafe fn draw_menu(ui: *mut c_void) {
         }
     }
 
+    if safe_mode() {
+        warn(ui, "Safe mode: the game closed");
+        warn(ui, "during a race last time.");
+        small(ui, "No UI hiding or ult skip now.");
+        if small_button(ui, "Leave safe mode") {
+            SAFE_MODE.store(false, Ordering::Release);
+            log("safe mode off (menu)");
+        }
+    }
     let mut on = store::settings().enabled;
     if checkbox(ui, "Show overlay in game", &mut on) {
         store::update_settings(|x| x.enabled = on);
@@ -873,7 +944,9 @@ extern "C" fn sec_gameui(ui: *mut c_void, _: *mut c_void) {
         if s.skip_cutins {
             warn(ui, "Hooks the game: it changes what");
             warn(ui, "the game does. Off = no hooks.");
-            if cutin_skip::failed() {
+            if safe_mode() {
+                small(ui, "Paused: safe mode.");
+            } else if cutin_skip::failed() {
                 warn(ui, "Couldn't hook (see Hachimi's log).");
             } else if cutin_skip::installed() {
                 small(ui, &format!("Skipped this session: {}", cutin_skip::skipped()));
@@ -1292,6 +1365,9 @@ fn auto_hide_ui(in_race: bool, running: bool, t: f32) {
         .filter(|l| file_matches(l, t))
         .map(|l| l.race.runners.iter().map(|r| r.finish_time).filter(|f| f.is_finite()).fold(0.0f32, f32::max));
     let finished = last_finish.is_some_and(|f| f > 0.0 && t >= f + 0.5);
+    // a race with no matching race file (e.g. a new kind of race horseACT
+    // didn't save) is left alone: the game UI is only hidden for races we know
+    let known = last_finish.is_some() && !safe_mode();
     if hidden && AUTO_HIDDEN.load(Ordering::Acquire) && finished {
         AUTO_HIDDEN.store(false, Ordering::Release);
         AUTO_HIDE_DONE.store(true, Ordering::Release);
@@ -1332,7 +1408,7 @@ fn auto_hide_ui(in_race: bool, running: bool, t: f32) {
             return; // mid-refresh: the UI is briefly shown on purpose
         }
     }
-    if s.auto_hide_ui && !hidden && !AUTO_HIDE_DONE.load(Ordering::Acquire) && running && t > 0.3 && !finished && HIDE_UI_READY.load(Ordering::Acquire) {
+    if s.auto_hide_ui && known && !hidden && !AUTO_HIDE_DONE.load(Ordering::Acquire) && running && t > 0.3 && !finished && HIDE_UI_READY.load(Ordering::Acquire) {
         if toggle_game_ui() {
             AUTO_HIDDEN.store(true, Ordering::Release);
         }

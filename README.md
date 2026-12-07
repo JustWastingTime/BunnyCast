@@ -128,9 +128,6 @@ Testing without the game:
 - `examples/preview.rs` draws the in-game overlay to an image on the CPU from a
   race file at a chosen time.
 
-Releases: push a tag like `v1.0.0` (or run the "Build and release" workflow with
-a version) and GitHub Actions builds `bunnycast.dll` and publishes the release.
-
 ## License
 
 [MIT](LICENSE)

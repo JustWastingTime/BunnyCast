@@ -59,6 +59,9 @@ pub struct Look {
     pub players_first: bool,
     pub labels: HashMap<String, String>,
     pub teams: Vec<String>,
+    /// your own logo above the standings, and its height at 1080p
+    pub logo: Option<egui::TextureHandle>,
+    pub logo_h: f32,
 }
 
 #[derive(Default)]
@@ -135,6 +138,8 @@ fn look_from(st: &crate::store::Settings) -> Look {
         players_first: st.players_first,
         labels: st.labels.iter().cloned().collect(),
         teams: st.teams.clone(),
+        logo: None,
+        logo_h: 0.0,
     }
 }
 
@@ -194,6 +199,10 @@ pub fn draw_race(ctx: &egui::Context, size: Vec2, race: &crate::race::Race, key:
     let t = render_clock(o, game_t, running, age, dt).clamp(0.0, race.duration as f64) as f32;
 
     o.look = look_from(st);
+    if st.logo && st.standings {
+        o.look.logo = crate::logo::texture(ctx, &st.logo_file);
+        o.look.logo_h = st.logo_size as f32;
+    }
     o.has_race = true;
     o.race_name = race.name.clone();
     o.race_meta = race.meta.clone();
@@ -429,11 +438,26 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
     let head = 36.0 * k;
     let h = head + o.ranking.len() as f32 * row_h + 8.0 * k;
     let x0 = if o.look.right { size.x - 40.0 * k - w } else { 40.0 * k };
+    // your logo sits centred above the box, no wider than it, and moves with it
+    let logo = o.look.logo.as_ref().map(|tex| {
+        let [tw, th] = tex.size();
+        let aspect = tw as f32 / th.max(1) as f32;
+        let mut lh = o.look.logo_h * k;
+        if lh * aspect > w {
+            lh = w / aspect;
+        }
+        (tex.id(), Vec2::new(lh * aspect, lh))
+    });
+    let logo_space = logo.map(|(_, s)| s.y + 10.0 * k).unwrap_or(0.0);
     // vertical place: 0% = top, 50% = centred in the space above the tracker, 100% = just above it
     let top = 24.0 * k;
     let bottom = if o.look.tracker { size.y - (TRACK_BOTTOM + TRACK_H + 24.0) * k } else { size.y - 24.0 * k };
-    let y0 = (top + (bottom - top - h).max(0.0) * o.look.standings_y).max(top);
+    let y0 = (top + (bottom - top - h - logo_space).max(0.0) * o.look.standings_y).max(top) + logo_space;
     let rect = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(w, h));
+    if let Some((id, ls)) = logo {
+        let lr = Rect::from_center_size(Pos2::new(rect.center().x, y0 - logo_space + ls.y / 2.0), ls);
+        painter.image(id, lr, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    }
     let rad = CornerRadius::same((12.0 * k).round().clamp(0.0, 255.0) as u8);
     painter.rect_filled(rect.translate(Vec2::new(0.0, 6.0 * k)), rad, Color32::from_black_alpha(40));
     painter.rect_filled(rect, rad, panel);

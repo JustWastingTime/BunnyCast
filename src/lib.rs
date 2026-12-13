@@ -19,6 +19,7 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 mod cutin_skip;
+pub mod logo;
 pub mod overlay;
 pub mod race;
 pub mod store;
@@ -905,6 +906,7 @@ extern "C" fn sec_show(ui: *mut c_void, _: *mut c_void) {
         toggle(ui, "Running style", |s| s.style, |s, v| s.style = v);
         toggle(ui, "Highlights (!)", |s| s.highlights, |s, v| s.highlights = v);
         toggle(ui, "Players first", |s| s.players_first, |s, v| s.players_first = v);
+        toggle(ui, "Logo", |s| s.logo, |s, v| s.logo = v);
     });
 }
 
@@ -914,6 +916,17 @@ extern "C" fn sec_layout(ui: *mut c_void, _: *mut c_void) {
         row(ui, row_size);
         row(ui, row_height);
         row(ui, row_opacity);
+        if store::settings().logo {
+            row(ui, row_logo);
+            let st = logo::status(&store::settings().logo_file);
+            small(ui, &short(&st, 34));
+            if st.starts_with("Add ") {
+                small(ui, "the hachimi folder (PNG).");
+            }
+            if small_button(ui, "Reload logo") {
+                logo::reload();
+            }
+        }
     });
 }
 
@@ -982,6 +995,19 @@ extern "C" fn row_height(ui: *mut c_void, _: *mut c_void) {
         }
         if small_button(ui, "Down") {
             store::update_settings(|x| x.standings_y = (x.standings_y + 10).min(100));
+        }
+    });
+}
+
+extern "C" fn row_logo(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let s = store::settings();
+        small(ui, &format!("Logo {}px", s.logo_size));
+        if small_button(ui, "-  ") {
+            store::update_settings(|x| x.logo_size = x.logo_size.saturating_sub(10).max(store::LOGO_MIN));
+        }
+        if small_button(ui, "+  ") {
+            store::update_settings(|x| x.logo_size = (x.logo_size + 10).min(store::LOGO_MAX));
         }
     });
 }

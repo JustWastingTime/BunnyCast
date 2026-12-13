@@ -53,6 +53,12 @@ pub struct Settings {
     /// The tournament's teams, in order (team 1 first). A player's note is their team.
     pub teams: Vec<String>,
     pub folder: String, // optional override for the race files folder
+    /// show your own PNG logo above the standings (only if the file exists)
+    pub logo: bool,
+    /// the logo file: a name in the hachimi folder, or a full path
+    pub logo_file: String,
+    /// logo height at 1080p, in pixels
+    pub logo_size: u32,
 }
 
 impl Default for Settings {
@@ -78,12 +84,24 @@ impl Default for Settings {
             labels: vec![],
             teams: vec![],
             folder: String::new(),
+            logo: true,
+            logo_file: crate::logo::DEFAULT_FILE.into(),
+            logo_size: 80,
         }
     }
 }
 
+/// Logo height limits (pixels at 1080p).
+pub const LOGO_MIN: u32 = 30;
+pub const LOGO_MAX: u32 = 300;
+
 pub static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 static SETTINGS_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The folder bunnycast.json lives in (Hachimi's folder), once known.
+pub fn base_dir() -> Option<PathBuf> {
+    SETTINGS_PATH.lock().unwrap().as_ref().and_then(|p| p.parent().map(Path::to_path_buf))
+}
 
 pub fn settings() -> Settings {
     SETTINGS.lock().unwrap().clone().unwrap_or_default()
@@ -122,6 +140,11 @@ pub fn load_settings(hachimi_dir: Option<&Path>) {
             s.labels.sort_by_key(|(k, _)| pos(k));
         }
         s.folder = v["raceFolder"].as_str().unwrap_or("").into();
+        s.logo = b("logo", s.logo);
+        if let Some(f) = v["logoFile"].as_str() {
+            s.logo_file = f.into();
+        }
+        s.logo_size = v["logoSize"].as_u64().unwrap_or(s.logo_size as u64).clamp(LOGO_MIN as u64, LOGO_MAX as u64) as u32;
         match v["teams"].as_array() {
             Some(t) => s.teams = t.iter().filter_map(|x| x.as_str()).map(str::to_string).collect(),
             // older files had only notes: make a team for each note
@@ -170,6 +193,9 @@ fn save_settings() {
         "teams": s.teams,
         "playerOrder": s.labels.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
         "raceFolder": s.folder,
+        "logo": s.logo,
+        "logoFile": s.logo_file,
+        "logoSize": s.logo_size,
     });
     let _ = std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
 }

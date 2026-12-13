@@ -51,8 +51,9 @@ Settings are kept in `hachimi\bunnycast.json`.
 - **Show overlay in game**
 - **Show:** Standings, Tracker, Gaps (to the runner ahead: metres while racing,
   seconds at the finish), Running style (an icon: four arrows, the lit one shows End / Late / Pace / Front),
-  Highlights, Players first (player name as the main line, uma under it)
-- **Layout:** Right side, Size, standings Height, Opacity
+  Highlights, Players first (player name as the main line, uma under it), Logo
+- **Layout:** Right side, Size, standings Height, Opacity, and (with Logo on)
+  Logo size and **Reload logo**
 - **Teams:** opens the team manager. Every player from your races is saved
   automatically. Add your tournament's teams (colours in list order: blue, red,
   yellow, green, purple, orange, teal, pink) and pick a team per player. Team
@@ -73,6 +74,12 @@ Settings are kept in `hachimi\bunnycast.json`.
   lets every ult play again; the hook itself stays until the game closes. If
   another mod already skips cut-ins, leave this off.
 
+**Logo:** put your own PNG in the `hachimi` folder as `bunnycast_logo.png` and
+it shows centred above the standings, no wider than the box (transparency is
+kept). Logo size sets its height (30-300px at 1080p, default 80). A changed file
+is picked up within a couple of seconds, or press **Reload logo**. Big images
+are scaled down to 1024px on load.
+
 **Highlights:** the race file already knows what happens next. A white "!" pops
 up over a runner who will gain 3+ places in the next 6 seconds, or 2+ places
 into the top 3. It stays until they get there. At most 2 at a time, and not in
@@ -83,6 +90,7 @@ Settings are saved in `hachimi/bunnycast.json`. You can also set:
 - `teams` and `labels` (player → team), e.g. `"teams": ["Team 1"]`, `"labels": { "Bakushin": "Team 1" }` (easier from the menu)
 - `accent`: a colour like `"#ff6fae"`
 - `raceFolder`: a different race files folder
+- `logoFile`: a different logo file (a name in the hachimi folder, or a full path)
 
 If the menu says **"This race has no new race file"**, the newest file is older
 than this race. This can happen when horseACT doesn't save that race type, for

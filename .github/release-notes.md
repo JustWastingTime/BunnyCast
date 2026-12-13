@@ -1,3 +1,5 @@
+**New in v1.1.0:** your own logo above the standings. Save a PNG as `bunnycast_logo.png` in the `hachimi` folder, then use **Show → Logo** and **Layout → Logo size**.
+
 **Download `bunnycast.dll` below.**
 
 1. Copy `bunnycast.dll` into the game folder (next to the game's `.exe`).

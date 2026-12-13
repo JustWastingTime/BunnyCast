@@ -23,6 +23,7 @@ pub mod logo;
 pub mod overlay;
 pub mod race;
 pub mod store;
+pub mod theme;
 #[cfg(windows)]
 mod render_d3d;
 
@@ -384,7 +385,10 @@ pub fn overlay_ready() -> bool {
 
 pub fn draw_plan() -> Option<Plan> {
     let settings = store::settings();
-    if !settings.enabled || !IN_RACE.load(Ordering::Acquire) {
+    if !IN_RACE.load(Ordering::Acquire) {
+        return preview_plan(settings);
+    }
+    if !settings.enabled {
         return None;
     }
     let l = store::CURRENT.lock().unwrap().clone()?;
@@ -402,6 +406,42 @@ pub fn draw_plan() -> Option<Plan> {
         settings,
     })
 }
+
+/// The theme editor's preview: while its window is open (and outside races),
+/// a made-up race plays on a loop so you can see the theme on screen.
+fn preview_plan(mut settings: store::Settings) -> Option<Plan> {
+    let open = ms_now().saturating_sub(THEME_SEEN_MS.load(Ordering::Acquire)) < 500 && THEME_SEEN_MS.load(Ordering::Acquire) > 0;
+    if !open || !PREVIEW_ON.load(Ordering::Acquire) {
+        *PREVIEW_SINCE.lock().unwrap() = None;
+        return None;
+    }
+    static DEMO: OnceLock<std::sync::Arc<race::Race>> = OnceLock::new();
+    let race = DEMO.get_or_init(|| std::sync::Arc::new(race::demo())).clone();
+    let since = *PREVIEW_SINCE.lock().unwrap().get_or_insert_with(Instant::now);
+    // from just after the break to a few seconds past the finish, then again
+    let from = 6.0f32;
+    let lap = race.duration - from + 4.0;
+    let el = since.elapsed().as_secs_f32();
+    let n = (el / lap).floor();
+    let t = (from + el - n * lap).min(race.duration);
+    // show team colours: put the demo players in your teams (or Team 1-4)
+    if settings.teams.is_empty() {
+        settings.teams = (1..=4).map(|i| format!("Team {i}")).collect();
+    }
+    settings.labels = race
+        .runners
+        .iter()
+        .take(8)
+        .enumerate()
+        .map(|(i, r)| (store::player_key(&r.trainer, &r.name), settings.teams[i % settings.teams.len()].clone()))
+        .collect();
+    if !settings.standings && !settings.tracker {
+        settings.standings = true;
+        settings.tracker = true;
+    }
+    Some(Plan { race, key: format!("preview-{n}"), t, running: true, age: 0.0, settings })
+}
+static PREVIEW_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
 // ---------------------------------------------------------------------------
 // Reading the race clock (main thread, read-only)
@@ -871,6 +911,7 @@ unsafe fn draw_menu(ui: *mut c_void) {
     // grouped and stacked, so the section stays as narrow as Hachimi's own
     section(ui, "bc-show", "Show", true, sec_show);
     section(ui, "bc-layout", "Layout", false, sec_layout);
+    section(ui, "bc-theme", "Theme", false, sec_theme);
     section(ui, "bc-teams", "Teams", false, sec_teams);
     section(ui, "bc-gameui", "Game UI", false, sec_gameui);
     if let Some(f) = a.ui_separator {
@@ -915,7 +956,6 @@ extern "C" fn sec_layout(ui: *mut c_void, _: *mut c_void) {
         toggle(ui, "Right side", |s| s.right, |s, v| s.right = v);
         row(ui, row_size);
         row(ui, row_height);
-        row(ui, row_opacity);
         if store::settings().logo {
             row(ui, row_logo);
             let st = logo::status(&store::settings().logo_file);
@@ -1015,12 +1055,276 @@ extern "C" fn row_logo(ui: *mut c_void, _: *mut c_void) {
 extern "C" fn row_opacity(ui: *mut c_void, _: *mut c_void) {
     let _ = catch_unwind(|| unsafe {
         let s = store::settings();
-        small(ui, &format!("Opacity {}%", s.opacity));
+        small(ui, &format!("Opacity {}%", s.theme.opacity));
         if small_button(ui, "- ") {
-            store::update_settings(|x| x.opacity = x.opacity.saturating_sub(10).max(20));
+            store::update_settings(|x| x.theme.opacity = x.theme.opacity.saturating_sub(10).max(theme::OPACITY_MIN));
         }
         if small_button(ui, "+ ") {
-            store::update_settings(|x| x.opacity = (x.opacity + 10).min(100));
+            store::update_settings(|x| x.theme.opacity = (x.theme.opacity + 10).min(theme::OPACITY_MAX));
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Themes: the menu section and the theme editor window
+// ---------------------------------------------------------------------------
+
+static THEME_WINDOW: Mutex<Option<i32>> = Mutex::new(None);
+/// When the editor window last drew (ms_now); the preview runs while it's open.
+static THEME_SEEN_MS: AtomicU64 = AtomicU64::new(0);
+static PREVIEW_ON: AtomicBool = AtomicBool::new(true);
+static DELETE_ARMED: Mutex<Option<(usize, Instant)>> = Mutex::new(None);
+
+/// Every theme you can pick: the built-in ones, then your saved ones.
+fn all_themes(st: &store::Settings) -> Vec<theme::Theme> {
+    let mut v = theme::presets();
+    v.extend(st.saved_themes.iter().cloned());
+    v
+}
+
+/// The theme's name, with "(changed)" if you've edited it since picking it.
+fn theme_title(st: &store::Settings) -> String {
+    let t = &st.theme;
+    let same = |o: &theme::Theme| o.colors == t.colors && o.opacity == t.opacity && o.corners == t.corners;
+    let base = all_themes(st).into_iter().rev().find(|o| o.name.eq_ignore_ascii_case(&t.name));
+    match base {
+        Some(b) if same(&b) => t.name.clone(),
+        _ => format!("{} (changed)", t.name),
+    }
+}
+
+fn apply_theme(t: theme::Theme) {
+    store::update_settings(|x| x.theme = t);
+    // refresh the editor's text boxes
+    NOTE_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+unsafe fn with_ud(ui: *mut c_void, cb: UiCb, ud: usize) {
+    match api().ui_horizontal {
+        Some(f) => {
+            f(ui, Some(cb), ud as *mut c_void);
+        }
+        None => cb(ui, ud as *mut c_void),
+    }
+}
+
+extern "C" fn sec_theme(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let st = store::settings();
+        let themes = all_themes(&st);
+        match api().ui_combo_menu {
+            Some(f) => {
+                let mut names: Vec<CString> = themes.iter().map(|t| cstr(&t.name)).collect();
+                let cur = themes.iter().rposition(|t| t.name.eq_ignore_ascii_case(&st.theme.name));
+                // a theme that isn't in the list (never saved) shows as its own entry
+                if cur.is_none() {
+                    names.push(cstr(&st.theme.name));
+                }
+                let ptrs: Vec<*const c_char> = names.iter().map(|c| c.as_ptr()).collect();
+                let mut sel: i32 = cur.unwrap_or(themes.len()) as i32;
+                if f(ui, cstr("bc-theme-pick").as_ptr(), &mut sel, ptrs.as_ptr(), ptrs.len(), null_mut(), 0) {
+                    if let Some(t) = themes.get(sel.max(0) as usize) {
+                        apply_theme(t.clone());
+                    }
+                }
+            }
+            None => {
+                // older Hachimi: step through the themes
+                if small_button(ui, &format!("{} >", short(&st.theme.name, 20))) {
+                    let i = themes.iter().rposition(|t| t.name.eq_ignore_ascii_case(&st.theme.name)).map(|i| i + 1).unwrap_or(0);
+                    apply_theme(themes[i % themes.len()].clone());
+                }
+            }
+        }
+        small(ui, &short(&theme_title(&st), 30));
+        row(ui, row_opacity);
+        if button(ui, "Theme editor...") {
+            open_theme_window();
+        }
+    });
+}
+
+fn open_theme_window() {
+    let a = api();
+    let (Some(new_id), Some(show)) = (a.new_window_id, a.show_window) else {
+        notify("This Hachimi build can't open plugin windows");
+        return;
+    };
+    let mut w = THEME_WINDOW.lock().unwrap();
+    if let (Some(id), Some(close)) = (*w, a.close_window) {
+        unsafe { close(id) };
+    }
+    unsafe {
+        let id = new_id();
+        *w = Some(id);
+        show(id, cstr("BunnyCast · theme").as_ptr(), Some(theme_contents), Some(theme_bottom), null_mut());
+    }
+}
+
+extern "C" fn theme_contents(ui: *mut c_void, _: *mut c_void) {
+    THEME_SEEN_MS.store(ms_now().max(1), Ordering::Release);
+    let _ = catch_unwind(|| unsafe {
+        let st = store::settings();
+        heading(ui, "Themes");
+        let mut pv = PREVIEW_ON.load(Ordering::Acquire);
+        if checkbox(ui, "Preview on screen (outside races)", &mut pv) {
+            PREVIEW_ON.store(pv, Ordering::Release);
+        }
+        small(ui, "Built in:");
+        let n = theme::presets().len();
+        for start in (0..n).step_by(3) {
+            with_ud(ui, preset_row, start);
+        }
+        if !st.saved_themes.is_empty() {
+            small(ui, "Yours:");
+            for i in 0..st.saved_themes.len() {
+                with_ud(ui, saved_row, i);
+            }
+        }
+        separator(ui);
+        heading(ui, &short(&format!("Editing: {}", theme_title(&st)), 36));
+        small(ui, "Colours are hex: #rrggbb, or #rrggbbaa to make them see-through.");
+        for i in 0..theme::TEAM0 {
+            with_ud(ui, color_row, i);
+        }
+        match api().ui_collapsing_header {
+            Some(f) => {
+                f(ui, cstr("bc-theme-teams").as_ptr(), cstr("Team colours").as_ptr(), false, Some(team_colors), null_mut());
+            }
+            None => {
+                label(ui, "Team colours");
+                team_colors(ui, null_mut());
+            }
+        }
+        row(ui, row_opacity);
+        row(ui, row_corners);
+        separator(ui);
+        small(ui, "Save these colours as your own theme:");
+        row(ui, save_row);
+    });
+}
+
+extern "C" fn team_colors(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        small(ui, "In your team list's order.");
+        for i in theme::TEAM0..theme::SLOTS {
+            with_ud(ui, color_row, i);
+        }
+    });
+}
+
+extern "C" fn preset_row(ui: *mut c_void, ud: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let start = ud as usize;
+        for p in theme::presets().into_iter().skip(start).take(3) {
+            if small_button(ui, &p.name) {
+                apply_theme(p);
+            }
+        }
+    });
+}
+
+extern "C" fn saved_row(ui: *mut c_void, ud: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let i = ud as usize;
+        let st = store::settings();
+        let Some(t) = st.saved_themes.get(i).cloned() else { return };
+        colored(ui, t.color(theme::ACCENT), "■");
+        if small_button(ui, &short(&t.name, 24)) {
+            apply_theme(t.clone());
+        }
+        let armed = DELETE_ARMED.lock().unwrap().is_some_and(|(j, at)| j == i && at.elapsed() < Duration::from_secs(5));
+        if small_button(ui, if armed { "Sure?" } else { "Delete" }) {
+            if armed {
+                store::update_settings(|x| {
+                    if i < x.saved_themes.len() {
+                        x.saved_themes.remove(i);
+                    }
+                });
+                *DELETE_ARMED.lock().unwrap() = None;
+            } else {
+                *DELETE_ARMED.lock().unwrap() = Some((i, Instant::now()));
+            }
+        }
+    });
+}
+
+/// One colour: a swatch, its hex code (editable), and what it's for.
+extern "C" fn color_row(ui: *mut c_void, ud: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let i = ud as usize;
+        if i >= theme::SLOTS {
+            return;
+        }
+        let st = store::settings();
+        let [r, g, b, _] = st.theme.colors[i];
+        colored(ui, egui::Color32::from_rgb(r, g, b), "■");
+        let buf = note_buffer(&format!("\u{1}theme-color:{i}"), &st.theme.hex(i));
+        if let Some(f) = api().ui_text_edit {
+            if f(ui, buf, 10) {
+                if let Some(c) = theme::parse_hex(&CStr::from_ptr(buf).to_string_lossy()) {
+                    store::update_settings(|x| x.theme.colors[i] = c);
+                }
+            }
+        } else {
+            small(ui, &st.theme.hex(i));
+        }
+        small(ui, theme::SLOT_NAMES[i].1);
+    });
+}
+
+extern "C" fn row_corners(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let s = store::settings();
+        small(ui, &format!("Corners {}px", s.theme.corners));
+        if small_button(ui, " - ") {
+            store::update_settings(|x| x.theme.corners = x.theme.corners.saturating_sub(2));
+        }
+        if small_button(ui, " + ") {
+            store::update_settings(|x| x.theme.corners = (x.theme.corners + 2).min(theme::CORNERS_MAX));
+        }
+    });
+}
+
+extern "C" fn save_row(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let st = store::settings();
+        // starts as the current name, unless that's a built-in one
+        let start = if theme::is_preset(&st.theme.name) { String::new() } else { st.theme.name.clone() };
+        let buf = note_buffer("\u{1}theme-name", &start);
+        if let Some(f) = api().ui_text_edit {
+            f(ui, buf, 32);
+        }
+        if small_button(ui, "Save") {
+            let name = CStr::from_ptr(buf).to_string_lossy().trim().to_string();
+            if name.is_empty() {
+                notify("BunnyCast: type a name for your theme first");
+            } else if theme::is_preset(&name) {
+                notify("BunnyCast: that name is a built-in theme, pick another");
+            } else {
+                store::update_settings(|x| {
+                    x.theme.name = name.clone();
+                    let t = x.theme.clone();
+                    match x.saved_themes.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&name)) {
+                        Some(s) => *s = t,
+                        None => x.saved_themes.push(t),
+                    }
+                });
+                notify(&format!("BunnyCast: saved theme \"{name}\""));
+            }
+        }
+    });
+}
+
+extern "C" fn theme_bottom(ui: *mut c_void, _: *mut c_void) {
+    let _ = catch_unwind(|| unsafe {
+        let st = store::settings();
+        // undo your edits: back to the theme as it was picked or saved
+        let base = all_themes(&st).into_iter().rev().find(|o| o.name.eq_ignore_ascii_case(&st.theme.name));
+        if let Some(b) = base.filter(|b| *b != st.theme) {
+            if button(ui, &format!("Undo changes (back to {})", short(&b.name, 20))) {
+                apply_theme(b);
+            }
         }
     });
 }
@@ -1161,7 +1465,7 @@ extern "C" fn team_row(ui: *mut c_void, _: *mut c_void) {
         let i = TEAM_ROW.with(|t| t.get());
         let st = store::settings();
         let Some(name) = st.teams.get(i) else { return };
-        colored(ui, overlay::TEAM_COLORS[i % overlay::TEAM_COLORS.len()], "■");
+        colored(ui, st.theme.team(i), "■");
         let buf = note_buffer(&format!("\u{1}team:{i}"), name);
         if let Some(f) = api().ui_text_edit {
             if f(ui, buf, NOTE_LEN) {
@@ -1229,7 +1533,7 @@ extern "C" fn player_row(ui: *mut c_void, _: *mut c_void) {
         }
         let name = format!("{}{}", if here { "* " } else { "" }, short(&player, 28));
         match current {
-            Some(i) => colored(ui, overlay::TEAM_COLORS[i % overlay::TEAM_COLORS.len()], &name),
+            Some(i) => colored(ui, st.theme.team(i), &name),
             None => label(ui, &name),
         }
     });

@@ -224,18 +224,96 @@ pub fn parse(text: &str) -> Result<Race, String> {
 
     let duration = *times.last().unwrap_or(&0.0);
     let mut race = Race { name: format!("{race_type} · {dist_type}"), meta, distance, runners, times, pos, duration, start_rank: vec![] };
-    // places at the first moment of the race, for the ▲▼ arrows
-    let first = race.times.iter().copied().find(|&t| t > 0.0).unwrap_or(0.0);
-    let start = race.view_at(first);
-    let mut sr = vec![0; hn];
-    for v in &start {
-        sr[v.idx] = v.rank;
-    }
-    race.start_rank = sr;
+    race.set_start_rank();
     Ok(race)
 }
 
+/// A made-up race for the theme editor's preview: twelve runners over 1600m,
+/// front runners fading and closers coming late, so the standings reshuffle.
+pub fn demo() -> Race {
+    const FIELD: [(&str, &str, &str, &str); 12] = [
+        ("Velvet Comet", "Aki", "BUNS", "Runaway"),
+        ("Lucky Clover", "Mochi", "BUNS", "Front"),
+        ("Silver Ribbon", "Kei", "STAR", "Pace"),
+        ("Moonlit Waltz", "Rin", "STAR", "Pace"),
+        ("Crimson Dash", "Haru", "", "Late"),
+        ("Starry Bell", "Yuzu", "CLVR", "Late"),
+        ("Thunder Tulip", "Nao", "CLVR", "End"),
+        ("Pocket Rocket", "Sora", "", "Front"),
+        ("Maple Breeze", "Ren", "MPL", "Pace"),
+        ("Sugar Storm", "Hina", "MPL", "Late"),
+        ("Night Parade", "Tomo", "", "End"),
+        ("Honey Arrow", "Mika", "BUNS", "Pace"),
+    ];
+    let n = FIELD.len();
+    let distance = 1600.0f32;
+    let dt = 0.1f32;
+    let mut d = vec![0.0f32; n];
+    let mut finish = vec![f32::INFINITY; n];
+    let (mut times, mut pos) = (Vec::new(), Vec::new());
+    let mut t = 0.0f32;
+    loop {
+        times.push(t);
+        pos.push(
+            (0..n)
+                .map(|i| {
+                    let base = (i as f32 * 0.37).fract() * 0.7 + 0.1;
+                    (d[i], (base + 0.08 * (t * 0.2 + i as f32).sin()).clamp(0.0, 1.0))
+                })
+                .collect::<Vec<_>>(),
+        );
+        if finish.iter().all(|f| f.is_finite()) && t > finish.iter().fold(0.0f32, |a, &b| a.max(b)) + 2.0 {
+            break;
+        }
+        for i in 0..n {
+            let p = (d[i] / distance).min(1.0);
+            let early = match FIELD[i].3 {
+                "Runaway" => 1.0,
+                "Front" => 0.6,
+                "Pace" => 0.2,
+                "Late" => -0.4,
+                _ => -0.8,
+            };
+            let speed = 16.0 + early * (0.6 - p) * 1.6 + 0.25 * (t * 0.3 + i as f32).sin() + (i % 5) as f32 * 0.05;
+            let before = d[i];
+            d[i] += speed * dt;
+            if before < distance && d[i] >= distance {
+                finish[i] = t + dt * (distance - before) / (d[i] - before);
+            }
+        }
+        t += dt;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| finish[a].total_cmp(&finish[b]));
+    let runners = (0..n)
+        .map(|i| Runner {
+            name: FIELD[i].0.into(),
+            gate: i as i64 + 1,
+            frame: Some((i * 8 / n) as i64 + 1),
+            trainer: FIELD[i].1.into(),
+            club: FIELD[i].2.into(),
+            finish_order: order.iter().position(|&x| x == i).unwrap() as i64 + 1,
+            finish_time: finish[i],
+            style: FIELD[i].3.into(),
+        })
+        .collect();
+    let duration = *times.last().unwrap_or(&0.0);
+    let mut race = Race { name: "Preview · Mile".into(), meta: "Tokyo Turf · 1600m · Good".into(), distance, runners, times, pos, duration, start_rank: vec![] };
+    race.set_start_rank();
+    race
+}
+
 impl Race {
+    /// Places at the first moment of the race, for the ▲▼ arrows.
+    fn set_start_rank(&mut self) {
+        let first = self.times.iter().copied().find(|&t| t > 0.0).unwrap_or(0.0);
+        let mut sr = vec![0; self.runners.len()];
+        for v in &self.view_at(first) {
+            sr[v.idx] = v.rank;
+        }
+        self.start_rank = sr;
+    }
+
     /// Everyone at race time t (seconds since the gates opened), in ranking order.
     pub fn view_at(&self, t: f32) -> Vec<View> {
         let n = self.runners.len();
@@ -306,6 +384,14 @@ mod tests {
     fn trainer_split() {
         assert_eq!(split_trainer("Bakushin＠BUNS"), ("Bakushin".into(), "BUNS".into()));
         assert_eq!(split_trainer("Luna"), ("Luna".into(), "".into()));
+    }
+    #[test]
+    fn demo_race_finishes() {
+        let r = demo();
+        assert_eq!(r.runners.len(), 12);
+        assert!(r.duration > 60.0 && r.duration < 150.0);
+        assert!(r.runners.iter().all(|x| x.finish_time.is_finite()));
+        assert!(r.view_at(r.duration).iter().all(|v| v.finished));
     }
     #[test]
     fn base64() {

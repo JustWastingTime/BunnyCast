@@ -20,7 +20,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let out = &args[1];
     let (w, h): (usize, usize) = (args[2].parse().unwrap(), args[3].parse().unwrap());
-    let race = bunnycast::race::parse(&std::fs::read_to_string(&args[4]).unwrap()).unwrap();
+    // "demo" plays the theme editor's made-up race
+    let race = if args[4] == "demo" { bunnycast::race::demo() } else { bunnycast::race::parse(&std::fs::read_to_string(&args[4]).unwrap()).unwrap() };
     let t_end: f32 = args[5].parse().unwrap();
     println!("{} | {} | {} runners, {:.2}s", race.name, race.meta, race.runners.len(), race.duration);
     let mut fin: Vec<_> = race.runners.iter().collect();
@@ -28,6 +29,10 @@ fn main() {
     println!("finish order (horse numbers): {:?}", fin.iter().map(|r| r.gate).collect::<Vec<_>>());
     let mut settings = bunnycast::store::Settings::default();
     settings.players_first = std::env::var("BC_PLAYERS_FIRST").is_ok();
+    // BC_THEME=Daylight draws with that built-in theme
+    if let Ok(name) = std::env::var("BC_THEME") {
+        settings.theme = bunnycast::theme::presets().into_iter().find(|t| t.name.eq_ignore_ascii_case(&name)).expect("no such theme");
+    }
     // BC_NOTES="Player=Team 3;Other=Team 1" shows notes like the roster would
     for pair in std::env::var("BC_NOTES").unwrap_or_default().split(';').filter(|p| p.contains('=')) {
         let (k, v) = pair.split_once('=').unwrap();

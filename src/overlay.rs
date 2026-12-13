@@ -46,7 +46,7 @@ pub struct Look {
     pub right: bool,
     pub standings_y: f32,
     pub scale: f32,
-    pub opacity: f32,
+    pub theme: crate::theme::Theme,
     pub accent: Color32,
     pub ranking: bool,
     pub tracker: bool,
@@ -125,8 +125,8 @@ fn look_from(st: &crate::store::Settings) -> Look {
         right: st.right,
         standings_y: st.standings_y as f32 / 100.0,
         scale: st.scale as f32 / 100.0,
-        opacity: st.opacity as f32 / 100.0,
-        accent: hex(&st.accent).unwrap_or(Color32::from_rgb(0xff, 0x6f, 0xae)),
+        theme: st.theme.clone(),
+        accent: st.theme.color(crate::theme::ACCENT),
         ranking: st.standings,
         tracker: st.tracker,
         race_info: st.race_info,
@@ -306,7 +306,9 @@ pub fn draw_race(ctx: &egui::Context, size: Vec2, race: &crate::race::Race, key:
     let k = (size.x / 1920.0).min(size.y / 1080.0) * o.look.scale;
     let mut painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("bunnycast")));
     painter.set_opacity(o.alpha);
-    let panel = Color32::from_rgba_unmultiplied(14, 16, 24, (o.look.opacity * 255.0) as u8);
+    set_palette(&o.look.theme);
+    let [pr, pg, pb, _] = o.look.theme.colors[crate::theme::PANEL];
+    let panel = Color32::from_rgba_unmultiplied(pr, pg, pb, (o.look.theme.opacity.min(100) as f32 / 100.0 * 255.0) as u8);
     if o.look.ranking {
         draw_standings(o, &painter, k, size, panel, dt);
     }
@@ -348,14 +350,65 @@ fn num_colors(r: &Runner) -> (Color32, Color32) {
     (bg, rgb(0x111111))
 }
 
-const TEXT: Color32 = Color32::from_rgb(0xf4, 0xf5, 0xf8);
+/// The theme's colours for this frame (set at the start of draw_race).
+#[derive(Clone, Copy)]
+struct Palette {
+    text: Color32,
+    subtext: Color32,
+    muted: Color32,
+    line: Color32,
+    up: Color32,
+    down: Color32,
+    panel_rgb: [u8; 3],
+    corners: f32,
+    teams: [Color32; crate::theme::TEAMS],
+}
+thread_local! {
+    static PALETTE: std::cell::Cell<Option<Palette>> = const { std::cell::Cell::new(None) };
+}
+fn set_palette(t: &crate::theme::Theme) {
+    use crate::theme::*;
+    let [r, g, b, _] = t.colors[PANEL];
+    PALETTE.with(|p| {
+        p.set(Some(Palette {
+            text: t.color(TEXT),
+            subtext: t.color(SUBTEXT),
+            muted: t.color(MUTED),
+            line: t.color(BORDER),
+            up: t.color(UP),
+            down: t.color(DOWN),
+            panel_rgb: [r, g, b],
+            corners: t.corners as f32,
+            teams: std::array::from_fn(|i| t.team(i)),
+        }))
+    });
+}
+fn pal() -> Palette {
+    PALETTE.with(|p| p.get()).unwrap_or_else(|| {
+        set_palette(&crate::theme::Theme::default());
+        PALETTE.with(|p| p.get()).unwrap()
+    })
+}
+fn text_c() -> Color32 {
+    pal().text
+}
 /// the second line (player or uma): brighter than muted so it reads on stream
-const SUBTEXT: Color32 = Color32::from_rgb(0xd2, 0xd6, 0xe0);
+fn subtext_c() -> Color32 {
+    pal().subtext
+}
 fn muted() -> Color32 {
-    Color32::from_rgba_unmultiplied(0xf4, 0xf5, 0xf8, 148)
+    pal().muted
 }
 fn line() -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+    pal().line
+}
+/// The text colour at a given alpha, for faint rules and ticks (works on light panels too).
+fn ink(a: u8) -> Color32 {
+    let t = pal().text;
+    Color32::from_rgba_unmultiplied(t.r(), t.g(), t.b(), a)
+}
+fn corner_radius(k: f32) -> CornerRadius {
+    CornerRadius::same((pal().corners * k).round().clamp(0.0, 255.0) as u8)
 }
 
 fn bold(px: f32) -> FontId {
@@ -381,33 +434,25 @@ fn subline(r: &Runner, labels: &HashMap<String, String>) -> Option<(String, Stri
     (!t.is_empty()).then_some((t, String::new()))
 }
 
-/// Each team gets its own colour. "Team 3" (any note with a number) always gets
-/// colour 3, so colours stay the same from race to race; other notes are hashed.
-pub const TEAM_COLORS: [Color32; 8] = [
-    Color32::from_rgb(0x4e, 0xa8, 0xff), // blue
-    Color32::from_rgb(0xff, 0x6b, 0x6b), // red
-    Color32::from_rgb(0xff, 0xd1, 0x66), // yellow
-    Color32::from_rgb(0x5e, 0xe0, 0x96), // green
-    Color32::from_rgb(0xc0, 0x84, 0xfc), // purple
-    Color32::from_rgb(0xff, 0x9f, 0x43), // orange
-    Color32::from_rgb(0x2d, 0xd4, 0xbf), // teal
-    Color32::from_rgb(0xf4, 0x72, 0xb6), // pink
-];
+/// Each team gets its own colour (from the theme). "Team 3" (any note with a
+/// number) always gets colour 3, so colours stay the same from race to race;
+/// other notes are hashed.
 pub fn team_color(note: &str, teams: &[String]) -> Color32 {
+    let colors = pal().teams;
     // a defined team: its place in your team list
     if let Some(i) = teams.iter().position(|t| t.trim() == note.trim()) {
-        return TEAM_COLORS[i % TEAM_COLORS.len()];
+        return colors[i % colors.len()];
     }
     let digits: String = note.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
     let i = match digits.parse::<usize>() {
         Ok(n) if n > 0 => n - 1,
         _ => note.trim().to_lowercase().bytes().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)),
     };
-    TEAM_COLORS[i % TEAM_COLORS.len()]
+    colors[i % colors.len()]
 }
 
 fn elide(painter: &egui::Painter, text: &str, font: FontId, max_w: f32) -> String {
-    let w = |s: &str| painter.layout_no_wrap(s.to_string(), font.clone(), TEXT).size().x;
+    let w = |s: &str| painter.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x;
     if w(text) <= max_w {
         return text.to_string();
     }
@@ -458,7 +503,7 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
         let lr = Rect::from_center_size(Pos2::new(rect.center().x, y0 - logo_space + ls.y / 2.0), ls);
         painter.image(id, lr, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     }
-    let rad = CornerRadius::same((12.0 * k).round().clamp(0.0, 255.0) as u8);
+    let rad = corner_radius(k);
     painter.rect_filled(rect.translate(Vec2::new(0.0, 6.0 * k)), rad, Color32::from_black_alpha(40));
     painter.rect_filled(rect, rad, panel);
     painter.rect_stroke(rect, rad, Stroke::new(1.0, line()), StrokeKind::Inside);
@@ -471,13 +516,14 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
         "finished" => ("FINAL", false),
         _ => ("READY", false),
     };
-    let ptext = painter.layout_no_wrap(label.into(), bold(11.0 * k), TEXT);
+    let (pill, pill_text) = if live { (o.look.accent, crate::theme::ink_on(o.look.accent)) } else { (ink(20), text_c()) };
+    let ptext = painter.layout_no_wrap(label.into(), bold(11.0 * k), pill_text);
     let pr = Rect::from_min_size(
         Pos2::new(rect.max.x - 15.0 * k - ptext.size().x - 14.0 * k, rect.min.y + head / 2.0 - 9.0 * k),
         Vec2::new(ptext.size().x + 14.0 * k, 18.0 * k),
     );
-    painter.rect_filled(pr, CornerRadius::same((4.0 * k) as u8), if live { o.look.accent } else { Color32::from_white_alpha(20) });
-    painter.galley(pr.center() - ptext.size() / 2.0, ptext, TEXT);
+    painter.rect_filled(pr, CornerRadius::same(((4.0 * k).min(pal().corners * k)) as u8), pill);
+    painter.galley(pr.center() - ptext.size() / 2.0, ptext, pill_text);
     painter.hline(rect.x_range(), rect.min.y + head, Stroke::new(1.0, line()));
 
     // rows, sliding to their new place
@@ -534,12 +580,12 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
         let style_tag = if o.look.style { style_icon_kind(&r.style) } else { None };
         let has_second = !second.is_empty() || !team_note.is_empty() || style_tag.is_some();
         let name_y = if has_second { mid - 8.0 * k } else { mid };
-        let main_c = if r.finished { muted() } else { TEXT };
+        let main_c = if r.finished { muted() } else { text_c() };
         let main = elide(painter, &main, bold(15.0 * k), max_w);
         painter.text(Pos2::new(name_x, name_y), Align2::LEFT_CENTER, main, bold(15.0 * k), main_c);
         if has_second {
             let y = mid + 9.0 * k;
-            let dark = Color32::from_rgb(0x12, 0x14, 0x18);
+            let dark = crate::theme::ink_on(team.unwrap_or(o.look.accent));
             let pad = 5.0 * k;
             // tags first (they always show in full), the name gives way
             let tag = (!team_note.is_empty()).then(|| painter.layout_no_wrap(elide(painter, &team_note, bold(11.0 * k), max_w * 0.6), bold(11.0 * k), dark));
@@ -547,7 +593,7 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
             let tag_w = tag.as_ref().map(|g| g.size().x + pad * 2.0 + 5.0 * k).unwrap_or(0.0);
             let sty_w = if sty.is_some() { 22.0 * k } else { 0.0 };
             let sec_font = bold(12.5 * k);
-            let sec_c = if r.finished { muted() } else { SUBTEXT };
+            let sec_c = if r.finished { muted() } else { subtext_c() };
             let second = elide(painter, &second, sec_font.clone(), (max_w - tag_w - sty_w).max(0.0));
             let sw = if second.is_empty() { 0.0 } else { painter.layout_no_wrap(second.clone(), sec_font.clone(), sec_c).size().x };
             painter.text(Pos2::new(name_x, y), Align2::LEFT_CENTER, second, sec_font, sec_c);
@@ -568,7 +614,7 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
             // ▲3 / ▼2 for a moment after a change, with the triangle drawn as a shape (not every font has the glyph)
             let fade = ((MOVE_SHOW - age) / MOVE_FADE).clamp(0.0, 1.0);
             let up = change > 0;
-            let col = if up { Color32::from_rgb(0x6e, 0xe7, 0xa0) } else { Color32::from_rgb(0xff, 0x8a, 0x8a) }.gamma_multiply(fade);
+            let col = if up { pal().up } else { pal().down }.gamma_multiply(fade);
             let num = painter.layout_no_wrap(change.abs().to_string(), bold(11.0 * k), col);
             let nx = rect.max.x - 14.0 * k - gap_w - num.size().x;
             painter.galley(Pos2::new(nx, mid - num.size().y / 2.0), num, col);
@@ -582,7 +628,7 @@ fn draw_standings(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, 
             painter.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
         }
         if i > 0 {
-            painter.hline(rect.x_range().shrink(1.0), top, Stroke::new(1.0, Color32::from_white_alpha(10)));
+            painter.hline(rect.x_range().shrink(1.0), top, Stroke::new(1.0, ink(10)));
         }
     }
     let live: std::collections::HashSet<&String> = o.ranking.iter().map(|r| &r.id).collect();
@@ -641,7 +687,7 @@ fn draw_tracker(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, pa
     let rect = Rect::from_min_size(Pos2::new((size.x - w) / 2.0, size.y - TRACK_BOTTOM * k - h), Vec2::new(w, h));
     // the info box text was laid out for a 132px-tall bar: centre it in this one
     let oy = (h - 132.0 * k) / 2.0;
-    let rad = CornerRadius::same((12.0 * k).round().clamp(0.0, 255.0) as u8);
+    let rad = corner_radius(k);
     painter.rect_filled(rect.translate(Vec2::new(0.0, 6.0 * k)), rad, Color32::from_black_alpha(40));
     painter.rect_filled(rect, rad, panel);
     painter.rect_stroke(rect, rad, Stroke::new(1.0, line()), StrokeKind::Inside);
@@ -671,9 +717,9 @@ fn draw_tracker(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, pa
         let name = elide(painter, &o.race_name.to_uppercase(), bold(12.0 * k), maxw);
         painter.text(Pos2::new(x, rect.min.y + oy + 36.0 * k), Align2::LEFT_CENTER, name, bold(12.0 * k), muted());
         let togo = (d_total - lead).max(0.0).ceil() as i64;
-        let big = painter.layout_no_wrap(togo.to_string(), bold(34.0 * k), TEXT);
+        let big = painter.layout_no_wrap(togo.to_string(), bold(34.0 * k), text_c());
         let bw = big.size().x;
-        painter.galley(Pos2::new(x, rect.min.y + oy + 66.0 * k - big.size().y / 2.0), big, TEXT);
+        painter.galley(Pos2::new(x, rect.min.y + oy + 66.0 * k - big.size().y / 2.0), big, text_c());
         painter.text(Pos2::new(x + bw + 5.0 * k, rect.min.y + oy + 72.0 * k), Align2::LEFT_CENTER, "M TO GO", reg(12.0 * k), muted());
         let meta = elide(painter, &o.race_meta, reg(11.5 * k), maxw);
         painter.text(Pos2::new(x, rect.min.y + oy + 98.0 * k), Align2::LEFT_CENTER, meta, reg(11.5 * k), muted());
@@ -681,7 +727,7 @@ fn draw_tracker(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, pa
     }
 
     let track = Rect::from_min_max(Pos2::new(rect.min.x + info_w + 26.0 * k, rect.min.y), Pos2::new(rect.max.x - 26.0 * k, rect.max.y));
-    let rail = Stroke::new(1.0, Color32::from_white_alpha(56));
+    let rail = Stroke::new(1.0, ink(56));
     painter.hline(track.x_range(), track.min.y + 16.0 * k, rail);
     painter.hline(track.x_range(), track.max.y - 16.0 * k, rail);
 
@@ -739,19 +785,19 @@ fn draw_tracker(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, pa
             let mut white = true;
             while y < track.max.y - 10.0 * k {
                 let y2 = (y + 5.0 * k).min(track.max.y - 10.0 * k);
-                clip.rect_filled(Rect::from_min_max(Pos2::new(px, y), Pos2::new(px + 3.0 * k, y2)), 0, if white { TEXT } else { rgb(0x111111) });
+                clip.rect_filled(Rect::from_min_max(Pos2::new(px, y), Pos2::new(px + 3.0 * k, y2)), 0, if white { Color32::from_rgb(0xf4, 0xf5, 0xf8) } else { rgb(0x111111) });
                 white = !white;
                 y = y2;
             }
         } else {
             let mut y = track.min.y + 10.0 * k;
             while y < track.max.y - 10.0 * k {
-                clip.vline(px, y..=(y + 3.0 * k), Stroke::new(1.0, Color32::from_white_alpha(46)));
+                clip.vline(px, y..=(y + 3.0 * k), Stroke::new(1.0, ink(46)));
                 y += 6.0 * k;
             }
         }
         let label = if goal { "GOAL".to_string() } else { format!("{}", (d_total - m).round() as i64) };
-        clip.text(Pos2::new(px + 5.0 * k, track.min.y + 9.0 * k), Align2::LEFT_TOP, label, bold(10.5 * k), if goal { TEXT } else { muted() });
+        clip.text(Pos2::new(px + 5.0 * k, track.min.y + 9.0 * k), Align2::LEFT_TOP, label, bold(10.5 * k), if goal { text_c() } else { muted() });
     }
 
     // runners: fill the strip with however wide the field is spread
@@ -777,7 +823,8 @@ fn draw_tracker(o: &mut Overlay, painter: &egui::Painter, k: f32, size: Vec2, pa
         if r.finished {
             // dim finished runners
             num_badge(&clip, c, DOT_R * k, r, 18.0 * k, ring);
-            clip.circle_filled(c, DOT_R * k, Color32::from_rgba_unmultiplied(14, 16, 24, 110));
+            let [pr, pg, pb] = pal().panel_rgb;
+            clip.circle_filled(c, DOT_R * k, Color32::from_rgba_unmultiplied(pr, pg, pb, 110));
         } else {
             num_badge(&clip, c, DOT_R * k, r, 18.0 * k, ring);
             if o.highlight.contains_key(&r.id) {

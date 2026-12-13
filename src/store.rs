@@ -46,8 +46,10 @@ pub struct Settings {
     pub right: bool,
     pub standings_y: u32, // percent: 0 top, 50 middle, 100 bottom
     pub scale: u32,   // percent
-    pub opacity: u32, // percent
-    pub accent: String,
+    /// colours, panel opacity and corners the overlay is drawn with
+    pub theme: crate::theme::Theme,
+    /// your own saved themes (the built-in ones aren't stored)
+    pub saved_themes: Vec<crate::theme::Theme>,
     /// Player roster: every player seen in a race, with your note (may be empty).
     pub labels: Vec<(String, String)>,
     /// The tournament's teams, in order (team 1 first). A player's note is their team.
@@ -79,8 +81,8 @@ impl Default for Settings {
             right: false,
             standings_y: 50,
             scale: 100,
-            opacity: 72,
-            accent: "#ff6fae".into(),
+            theme: crate::theme::Theme::default(),
+            saved_themes: vec![],
             labels: vec![],
             teams: vec![],
             folder: String::new(),
@@ -127,9 +129,20 @@ pub fn load_settings(hachimi_dir: Option<&Path>) {
         s.right = v["side"].as_str() == Some("right");
         s.standings_y = v["standingsY"].as_u64().unwrap_or(50).min(100) as u32;
         s.scale = v["scale"].as_u64().unwrap_or(100).clamp(50, 200) as u32;
-        s.opacity = v["opacity"].as_u64().unwrap_or(72).clamp(20, 100) as u32;
-        if let Some(a) = v["accent"].as_str() {
-            s.accent = a.into();
+        match crate::theme::Theme::from_json(&v["theme"]) {
+            Some(t) => s.theme = t,
+            // older files: the default theme with their accent and opacity
+            None => {
+                if let Some(a) = v["accent"].as_str().and_then(crate::theme::parse_hex) {
+                    s.theme.colors[crate::theme::ACCENT] = a;
+                }
+                if let Some(o) = v["opacity"].as_u64() {
+                    s.theme.opacity = (o as u32).clamp(crate::theme::OPACITY_MIN, crate::theme::OPACITY_MAX);
+                }
+            }
+        }
+        if let Some(a) = v["savedThemes"].as_array() {
+            s.saved_themes = a.iter().filter_map(crate::theme::Theme::from_json).collect();
         }
         if let Some(l) = v["labels"].as_object() {
             s.labels = l.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
@@ -187,8 +200,8 @@ fn save_settings() {
         "side": if s.right { "right" } else { "left" },
         "standingsY": s.standings_y,
         "scale": s.scale,
-        "opacity": s.opacity,
-        "accent": s.accent,
+        "theme": s.theme.to_json(),
+        "savedThemes": s.saved_themes.iter().map(|t| t.to_json()).collect::<Vec<_>>(),
         "labels": labels,
         "teams": s.teams,
         "playerOrder": s.labels.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),

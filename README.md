@@ -52,10 +52,20 @@ Settings are kept in `hachimi\bunnycast.json`.
 - **Show:** Standings, Tracker, Gaps (to the runner ahead: metres while racing,
   seconds at the finish), Running style (an icon: four arrows, the lit one shows End / Late / Pace / Front),
   Highlights, Players first (player name as the main line, uma under it), Logo
-- **Layout:** Right side, Size, standings Height, Opacity, and (with Logo on)
+- **Layout:** Right side, Size, standings Height, and (with Logo on)
   Logo size and **Reload logo**
+- **Theme:** pick a theme (Midnight, the original dark glass look, is the
+  default; also Daylight, Neon, Carbon, Sakura and Broadcast, plus any you
+  saved), set the panel Opacity, or open the **Theme editor**. The editor
+  changes every colour (panel, border, text, second line, dim text, accent,
+  gain/loss arrows and the eight team colours) as hex codes (`#rrggbb`, or
+  `#rrggbbaa` for see-through), plus Opacity and Corners. **Save** keeps your
+  colours as your own theme; **Undo changes** goes back to the theme as you
+  picked it. While the editor is open outside a race, a made-up race plays on
+  screen so you can see the theme (turn off **Preview on screen** to hide it).
+  Themes are stored in `bunnycast.json` (`theme` and `savedThemes`).
 - **Teams:** opens the team manager. Every player from your races is saved
-  automatically. Add your tournament's teams (colours in list order: blue, red,
+  automatically. Add your tournament's teams (colours come from the theme, in list order; by default blue, red,
   yellow, green, purple, orange, teal, pink) and pick a team per player. Team
   players show a coloured stripe and team tag on the standings, and a ring in
   the team colour on the tracker. **Reset (tournament over)** clears everything

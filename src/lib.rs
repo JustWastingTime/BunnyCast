@@ -277,8 +277,6 @@ static IN_RACE: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Hachimi's "Hide ingame UI hotkey" setting is on (checked every few seconds).
 static HIDE_UI_READY: AtomicBool = AtomicBool::new(false);
-/// Hachimi's hide-UI key (virtual-key code), refreshed with HIDE_UI_READY.
-static HIDE_UI_KEY: AtomicU32 = AtomicU32::new(0x2D);
 static CLOCK_BITS: AtomicU32 = AtomicU32::new(0);
 static PREV_CLOCK_BITS: AtomicU32 = AtomicU32::new(0);
 /// When the last sample ran (ms since START).
@@ -778,7 +776,6 @@ fn worker() {
     let mut was_in_race = false;
     let mut was_scene = false;
     let mut last_cfg = Instant::now() - Duration::from_secs(10);
-    let mut key_watch = KeyWatch::default();
     loop {
         std::thread::sleep(Duration::from_millis(50));
         let _ = catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -796,11 +793,8 @@ fn worker() {
             }
             if last_cfg.elapsed() > Duration::from_secs(2) {
                 last_cfg = Instant::now();
-                let (ready, key) = hide_ui_hotkey();
-                HIDE_UI_READY.store(ready, Ordering::Release);
-                HIDE_UI_KEY.store(key, Ordering::Release);
+                HIDE_UI_READY.store(hide_ui_hotkey().0, Ordering::Release);
             }
-            watch_hide_key(&mut key_watch);
             if GAME_READY.load(Ordering::Acquire) && SAFE_NOTICE.swap(false, Ordering::AcqRel) {
                 notify("BunnyCast: the game closed during a race last time. Safe mode is on (no UI hiding or ult skip) until you restart.");
             }
@@ -990,16 +984,13 @@ extern "C" fn sec_teams(ui: *mut c_void, _: *mut c_void) {
 extern "C" fn sec_gameui(ui: *mut c_void, _: *mut c_void) {
     let _ = catch_unwind(|| unsafe {
         toggle(ui, "Hide game UI during races", |s| s.auto_hide_ui, |s, v| s.auto_hide_ui = v);
-        if small_button(ui, "Hide/show now") && toggle_game_ui() {
-            manual_ui_toggle();
+        if small_button(ui, "Hide/show now") {
+            toggle_game_ui();
+            AUTO_HIDDEN.store(false, Ordering::Release);
         }
         if !HIDE_UI_READY.load(Ordering::Acquire) {
             small(ui, "Turn on Hachimi's");
             small(ui, "\"Hide ingame UI hotkey\" first");
-        } else if store::settings().auto_hide_ui {
-            small(ui, &format!("Press {} to get the game UI", key_name(HIDE_UI_KEY.load(Ordering::Acquire))));
-            small(ui, "back (e.g. to Skip). It stays");
-            small(ui, "shown for the rest of that race.");
         }
         toggle(ui, "Skip ult animations", |s| s.skip_cutins, |s, v| s.skip_cutins = v);
         let s = store::settings();
@@ -1677,90 +1668,6 @@ fn toggle_game_ui() -> bool {
         PostMessageW(hwnd, WM_KEYUP, key as usize, 1 | (scan << 16) | (1 << 30) | (1 << 31));
     }
     true
-}
-
-/// The player showed or hid the game UI themselves (menu button or Hachimi's
-/// key). Shown during a race means "I want it back", e.g. to press Skip, so
-/// auto hide leaves it shown for the rest of that race.
-fn manual_ui_toggle() {
-    *REFRESH.lock().unwrap() = Refresh::Idle;
-    AUTO_HIDDEN.store(false, Ordering::Release);
-    if !UI_HIDDEN.load(Ordering::Acquire) && IN_RACE.load(Ordering::Acquire) {
-        AUTO_HIDE_DONE.store(true, Ordering::Release);
-        log("game UI shown by the player: staying shown for this race");
-    }
-}
-
-/// Watches for the player pressing Hachimi's hide-UI key themselves (Hachimi
-/// toggles the UI on it), so our idea of hidden/shown stays right. Only reads
-/// the keyboard state: our own posted key presses don't show up here.
-#[derive(Default)]
-struct KeyWatch {
-    primed: bool,
-    down: bool,
-}
-
-#[cfg(windows)]
-#[link(name = "user32")]
-extern "system" {
-    fn GetAsyncKeyState(key: i32) -> i16;
-    fn GetForegroundWindow() -> isize;
-}
-
-#[cfg(windows)]
-fn watch_hide_key(w: &mut KeyWatch) {
-    if !HIDE_UI_READY.load(Ordering::Acquire) {
-        *w = KeyWatch::default();
-        return;
-    }
-    let key = HIDE_UI_KEY.load(Ordering::Acquire);
-    let st = unsafe { GetAsyncKeyState(key as i32) } as u16;
-    let down = st & 0x8000 != 0;
-    let tapped = st & 1 != 0; // pressed and released between two polls
-    if !w.primed {
-        // the first read can report an old press
-        *w = KeyWatch { primed: true, down };
-        return;
-    }
-    let pressed = !w.down && (down || tapped);
-    w.down = down;
-    if pressed && game_has_focus() {
-        UI_HIDDEN.fetch_xor(true, Ordering::AcqRel);
-        manual_ui_toggle();
-    }
-}
-
-#[cfg(not(windows))]
-fn watch_hide_key(_: &mut KeyWatch) {}
-
-/// The key went to the game (not to OBS or a browser in front of it).
-#[cfg(windows)]
-fn game_has_focus() -> bool {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg == 0 {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(fg, &mut pid);
-        pid == GetCurrentProcessId()
-    }
-}
-
-fn key_name(vk: u32) -> String {
-    match vk {
-        0x2D => "Insert".into(),
-        0x2E => "Delete".into(),
-        0x24 => "Home".into(),
-        0x23 => "End".into(),
-        0x21 => "Page Up".into(),
-        0x22 => "Page Down".into(),
-        0x13 => "Pause".into(),
-        0x91 => "Scroll Lock".into(),
-        0x70..=0x87 => format!("F{}", vk - 0x6F),
-        0x30..=0x39 | 0x41..=0x5A => char::from(vk as u8).to_string(),
-        _ => "Hachimi's hide-UI key".into(),
-    }
 }
 
 /// Whether the game UI is hidden by our key presses (Hachimi's hide is a toggle).

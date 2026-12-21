@@ -1,4 +1,4 @@
-**New in v1.2.1:** fixes the game UI getting flipped (hidden before the race with no Skip button, shown with ghosted copies during it, blank between Champions Meet races). BunnyCast now presses Hachimi's hide-UI key only when the gates open and at the finish, with no extra show/hide around ults. Skill popups after an ult may now sit smaller while the UI is hidden.
+**New in v1.2.1:** hide single parts of the race UI. After your first race, **Game UI → Hide parts of the race UI** lists the pieces of the game's race screen; tick the ones to hide (say the commentary and the runner icons) and the rest, Skip included, stays. Use it instead of **Hide game UI during races**, which now presses Hachimi's key only at the gates and the finish (no more show/hide around ults, which could leave the UI flipped).
 
 **v1.2.0:** themes. Pick one of six built-in looks (Midnight, the original, plus Daylight, Neon, Carbon, Sakura and Broadcast) under **Theme** in BunnyCast's menu, or open the **Theme editor** to change every colour (team colours included), opacity and corners, and save your own. While the editor is open outside a race, a preview race plays on screen.
 

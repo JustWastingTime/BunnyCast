@@ -78,6 +78,11 @@ Settings are kept in `hachimi\bunnycast.json`.
   on at that moment, so extra presses during ults or screen changes could leave
   it flipped (hidden before the race, shown during it). If that ever happens,
   press the key once outside a race, or restart the game.
+- **Hide parts of the race UI** (in Game UI): after your first race this lists
+  the pieces of the game's race screen (commentary, the runner icons, ...). Tick
+  one and BunnyCast switches just that piece off in every race, so the rest,
+  such as Skip, stays usable. Use this instead of **Hide game UI during races**.
+  The list also goes to Hachimi's log ("race UI pieces").
 - **Skip ult animations** (off by default): stops ult cut-ins from playing, so
   the race just carries on with the skill banner. **This is the only option that
   hooks the game.** It hooks `RaceSkillCutInReserveCreator.AddCutInInfo` (the
@@ -113,10 +118,10 @@ example career races if you turned those off.
 - **No hooks** with default settings. It only uses Hachimi's interceptor if you
   turn on **Skip ult animations** (see above).
 - It doesn't write game memory. It reads a few fields (`RaceManager` →
-  `_horseManager` → `_reader` → `_curTime`) and calls one read-only getter
-  (`RaceManagerReplayBase.IsPlayingCutIn`, the same one Hachimi uses for its race
-  slider) on the game's main thread through Hachimi's plugin API. That getter is
-  only called while it hid the game UI during a race, to tidy the UI after an ult.
+  `_horseManager` → `_reader` → `_curTime`) on the game's main thread through
+  Hachimi's plugin API. Race UI pieces you tick are switched off with Unity's own
+  `GameObject.SetActive(false)`, the same kind of switch Hachimi's hide key uses;
+  nothing is switched off unless you tick it.
 - Game UI hiding only happens for races it has a matching race file for. A race
   it doesn't know (say, a new kind of race horseACT didn't save) is left alone.
 - **Safe mode:** if the game closed while a race was on screen, the next session

@@ -1,0 +1,238 @@
+//! Hide single pieces of the game's race UI (commentary, the runner icons on
+//! the left, ...) while leaving the rest, such as the Skip button, alone.
+//!
+//! No hooks. On the game's main thread (the same scheduled call that reads the
+//! race clock) BunnyCast finds the race screen's `Gallop.RaceUI` through field
+//! reads, lists the UI pieces it holds, and turns the ones picked in the menu
+//! off with Unity's own `GameObject.SetActive(false)`, the same kind of switch
+//! Hachimi's hide-UI key uses. The game may turn a piece back on (a new
+//! commentary line), so this runs again on every sample.
+
+use std::ffi::{c_char, c_void, CStr};
+use std::ptr::null_mut;
+use std::sync::{Mutex, OnceLock};
+
+use crate::{find_class, find_field, is_alive, log, read_obj, store, sym, Race, FIELD_ATTRIBUTE_STATIC};
+
+struct Ui {
+    main_view_class: *mut c_void,
+    race_ui_class: *mut c_void,
+    component: *mut c_void,
+    game_object: *mut c_void,
+    /// RaceManager field holding the RaceMainViewController
+    f_main_view: *mut c_void,
+    /// RaceMainViewController._raceUI
+    f_race_ui: *mut c_void,
+    field_get_name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    class_get_name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    set_active: unsafe extern "C" fn(*mut c_void, bool),
+    active_self: unsafe extern "C" fn(*mut c_void) -> bool,
+    get_game_object: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+}
+unsafe impl Send for Ui {}
+unsafe impl Sync for Ui {}
+
+static UI: OnceLock<Option<Ui>> = OnceLock::new();
+
+/// One piece of the race UI: a RaceUI field holding a component or object.
+struct Piece {
+    name: String,
+    go: *mut c_void,
+}
+
+struct State {
+    /// the RaceUI the pieces below belong to
+    race_ui: *mut c_void,
+    /// RaceUI's own fields that can hold a piece: (field, name)
+    fields: Vec<(*mut c_void, String)>,
+    /// objects BunnyCast turned off (so it can turn them back on when unticked)
+    hidden: Vec<*mut c_void>,
+}
+unsafe impl Send for State {}
+
+static STATE: Mutex<State> = Mutex::new(State { race_ui: null_mut(), fields: vec![], hidden: vec![] });
+
+/// Piece names seen in the last race, for the menu.
+pub static NAMES: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+unsafe fn init(r: &Race) -> Option<Ui> {
+    let icall: unsafe extern "C" fn(*const c_char) -> *mut c_void = sym("il2cpp_resolve_icall")?;
+    let ic = |s: &CStr| {
+        let p = icall(s.as_ptr());
+        (!p.is_null()).then_some(p)
+    };
+    let main_view_class = find_class("umamusume.dll", "Gallop", "RaceMainViewController");
+    let race_ui_class = find_class("umamusume.dll", "Gallop", "RaceUI");
+    let component = find_class("UnityEngine.CoreModule.dll", "UnityEngine", "Component");
+    let game_object = find_class("UnityEngine.CoreModule.dll", "UnityEngine", "GameObject");
+    if main_view_class.is_null() || race_ui_class.is_null() || component.is_null() || game_object.is_null() {
+        log("race UI pieces: classes not found");
+        return None;
+    }
+    // RaceManager (or a base class) has an instance field of type RaceMainViewController
+    let mut f_main_view = null_mut();
+    let mut class = r.race_manager;
+    'outer: for _ in 0..6 {
+        if class.is_null() {
+            break;
+        }
+        let mut iter = null_mut();
+        loop {
+            let f = (r.il.class_get_fields)(class, &mut iter);
+            if f.is_null() {
+                break;
+            }
+            if (r.il.field_get_flags)(f) & FIELD_ATTRIBUTE_STATIC != 0 {
+                continue;
+            }
+            let ty = (r.il.field_get_type)(f);
+            let k = if ty.is_null() { null_mut() } else { (r.il.class_from_type)(ty) };
+            if !k.is_null() && (r.il.class_is_assignable_from)(main_view_class, k) {
+                f_main_view = f;
+                break 'outer;
+            }
+        }
+        class = (r.il.class_get_parent)(class);
+    }
+    let f_race_ui = find_field(main_view_class, "_raceUI");
+    if f_main_view.is_null() || f_race_ui.is_null() {
+        log("race UI pieces: RaceManager -> RaceMainViewController -> _raceUI not found");
+        return None;
+    }
+    let ui = Ui {
+        main_view_class,
+        race_ui_class,
+        component,
+        game_object,
+        f_main_view,
+        f_race_ui,
+        field_get_name: sym("il2cpp_field_get_name")?,
+        class_get_name: sym("il2cpp_class_get_name")?,
+        set_active: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, bool)>(ic(c"UnityEngine.GameObject::SetActive(System.Boolean)")?),
+        active_self: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> bool>(ic(c"UnityEngine.GameObject::get_activeSelf()")?),
+        get_game_object: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> *mut c_void>(ic(c"UnityEngine.Component::get_gameObject()")?),
+    };
+    log("race UI pieces: ready");
+    Some(ui)
+}
+
+unsafe fn name_of(p: *const c_char) -> String {
+    if p.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+/// RaceUI's instance fields (its own and its game base classes').
+unsafe fn list_fields(r: &Race, ui: &Ui, race_ui: *mut c_void) -> Vec<(*mut c_void, String)> {
+    let mut out = vec![];
+    let mut class = (r.il.object_get_class)(race_ui);
+    for _ in 0..4 {
+        if class.is_null() || name_of((ui.class_get_name)(class)) == "MonoBehaviour" {
+            break;
+        }
+        let mut iter = null_mut();
+        loop {
+            let f = (r.il.class_get_fields)(class, &mut iter);
+            if f.is_null() {
+                break;
+            }
+            if (r.il.field_get_flags)(f) & FIELD_ATTRIBUTE_STATIC == 0 {
+                out.push((f, name_of((ui.field_get_name)(f))));
+            }
+        }
+        class = (r.il.class_get_parent)(class);
+    }
+    out
+}
+
+/// The GameObject behind a field's value, if it is a live component or object.
+unsafe fn piece_object(r: &Race, ui: &Ui, value: *mut c_void) -> Option<(*mut c_void, String)> {
+    if value.is_null() || !is_alive(r, value) {
+        return None;
+    }
+    let k = (r.il.object_get_class)(value);
+    let kind = name_of((ui.class_get_name)(k));
+    if (r.il.class_is_assignable_from)(ui.game_object, k) {
+        return Some((value, kind));
+    }
+    if (r.il.class_is_assignable_from)(ui.component, k) {
+        let go = (ui.get_game_object)(value);
+        if !go.is_null() && is_alive(r, go) {
+            return Some((go, kind));
+        }
+    }
+    None
+}
+
+/// Runs on every sample while the race scene is up (main thread).
+pub(crate) unsafe fn apply(r: &Race, rm: *mut c_void) {
+    let Some(ui) = UI.get_or_init(|| init(r)).as_ref() else { return };
+    let main_view = read_obj(rm, ui.f_main_view);
+    if main_view.is_null() || !is_alive(r, main_view) || !(r.il.class_is_assignable_from)(ui.main_view_class, (r.il.object_get_class)(main_view)) {
+        return;
+    }
+    let race_ui = read_obj(main_view, ui.f_race_ui);
+    if race_ui.is_null() || !is_alive(r, race_ui) || !(r.il.class_is_assignable_from)(ui.race_ui_class, (r.il.object_get_class)(race_ui)) {
+        return;
+    }
+    let mut st = STATE.lock().unwrap();
+    let mut pieces: Vec<Piece> = vec![];
+    if st.race_ui != race_ui {
+        // a new race screen: list its pieces once (also to the log, to help pick)
+        st.race_ui = race_ui;
+        st.hidden.clear();
+        st.fields = list_fields(r, ui, race_ui);
+        let mut lines = vec![];
+        for (f, name) in &st.fields {
+            let v = read_obj(race_ui, *f);
+            match piece_object(r, ui, v) {
+                Some((_, kind)) => lines.push(format!("{name} ({kind})")),
+                None if v.is_null() => lines.push(format!("{name}: empty")),
+                None => lines.push(format!("{name}: {} (not a UI object)", name_of((ui.class_get_name)((r.il.object_get_class)(v))))),
+            }
+        }
+        log(&format!("race UI pieces ({}): {}", st.fields.len(), lines.join(", ")));
+    }
+    for (f, name) in &st.fields {
+        if let Some((go, _)) = piece_object(r, ui, read_obj(race_ui, *f)) {
+            pieces.push(Piece { name: name.clone(), go });
+        }
+    }
+    {
+        let mut names = NAMES.lock().unwrap();
+        let now: Vec<String> = pieces.iter().map(|p| p.name.clone()).collect();
+        if *names != now {
+            *names = now;
+        }
+    }
+    let hide = &store::settings().hide_pieces;
+    for p in &pieces {
+        let want_hidden = hide.contains(&p.name);
+        let ours = st.hidden.contains(&p.go);
+        if want_hidden {
+            if (ui.active_self)(p.go) {
+                (ui.set_active)(p.go, false);
+                if !ours {
+                    st.hidden.push(p.go);
+                }
+            }
+        } else if ours {
+            // unticked: give back only what BunnyCast took away
+            (ui.set_active)(p.go, true);
+            st.hidden.retain(|g| *g != p.go);
+        }
+    }
+}
+
+/// The race scene is gone: its objects go with it.
+pub(crate) fn left_race() {
+    if let Ok(mut st) = STATE.try_lock() {
+        if !st.race_ui.is_null() {
+            st.race_ui = null_mut();
+            st.fields.clear();
+            st.hidden.clear();
+        }
+    }
+}

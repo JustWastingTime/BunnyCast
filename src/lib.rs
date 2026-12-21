@@ -9,9 +9,11 @@
 //!     present callback),
 //!   * reads a few fields on the game's main thread, the same race objects
 //!     Hachimi's race playback slider reads
-//!     (RaceManager -> _horseManager -> _reader -> _curTime), and calls one
-//!     read-only getter (RaceManagerReplayBase.IsPlayingCutIn),
-//!   * for "Hide game UI", presses Hachimi's own hide-UI key for you.
+//!     (RaceManager -> _horseManager -> _reader -> _curTime),
+//!   * for "Hide game UI", presses Hachimi's own hide-UI key for you,
+//!   * for race UI pieces you tick in the menu, finds them through field reads
+//!     (RaceManager -> RaceMainViewController -> _raceUI) and switches them off
+//!     with Unity's GameObject.SetActive(false); see race_ui.rs.
 //! It never writes game memory and sends nothing anywhere: no network use.
 //! The one exception is the opt-in "Skip ult animations" setting (off by
 //! default), which hooks the cut-in queue; see cutin_skip.rs.
@@ -24,6 +26,7 @@ pub mod overlay;
 pub mod race;
 pub mod store;
 pub mod theme;
+mod race_ui;
 #[cfg(windows)]
 mod render_d3d;
 
@@ -643,7 +646,13 @@ unsafe fn sample_inner() {
                     }
                 }
             }
+            if !safe_mode() {
+                race_ui::apply(r, rm);
+            }
         }
+    }
+    if state < 3 {
+        race_ui::left_race();
     }
     RACE_SCENE.store(state >= 3, Ordering::Release);
     let prev_state = CLOCK_STATE.swap(state, Ordering::AcqRel);
@@ -947,6 +956,7 @@ extern "C" fn sec_gameui(ui: *mut c_void, _: *mut c_void) {
             small(ui, "Turn on Hachimi's");
             small(ui, "\"Hide ingame UI hotkey\" first");
         }
+        race_pieces_menu(ui);
         toggle(ui, "Skip ult animations", |s| s.skip_cutins, |s, v| s.skip_cutins = v);
         let s = store::settings();
         if s.skip_cutins {
@@ -966,6 +976,32 @@ extern "C" fn sec_gameui(ui: *mut c_void, _: *mut c_void) {
             small(ui, "closes, but lets every ult play)");
         }
     });
+}
+
+/// Checkboxes for the race UI pieces seen in the last race.
+unsafe fn race_pieces_menu(ui: *mut c_void) {
+    let names = race_ui::NAMES.lock().unwrap().clone();
+    let s = store::settings();
+    small(ui, "Hide parts of the race UI:");
+    if names.is_empty() {
+        small(ui, "(start a race to list them)");
+    }
+    for n in names.iter().chain(s.hide_pieces.iter().filter(|h| !names.contains(h))) {
+        let mut v = s.hide_pieces.contains(n);
+        if checkbox(ui, n.trim_start_matches('_'), &mut v) {
+            let n = n.clone();
+            store::update_settings(move |x| {
+                x.hide_pieces.retain(|h| *h != n);
+                if v {
+                    x.hide_pieces.push(n);
+                }
+            });
+        }
+    }
+    if !s.hide_pieces.is_empty() && s.auto_hide_ui {
+        small(ui, "Tip: untick \"Hide game UI during");
+        small(ui, "races\" so Skip stays.");
+    }
 }
 
 extern "C" fn row_size(ui: *mut c_void, _: *mut c_void) {
@@ -1663,10 +1699,8 @@ fn auto_hide_ui(in_race: bool, running: bool, t: f32) {
     // moment and the next press brings back only that, so a press while the
     // game has its UI off (an ult, a screen change) would leave every later
     // press doing the opposite. No refreshes around ults for that reason.
-    if s.auto_hide_ui && known && !hidden && !AUTO_HIDE_DONE.load(Ordering::Acquire) && running && t > 0.3 && !finished && HIDE_UI_READY.load(Ordering::Acquire) {
-        if toggle_game_ui() {
-            AUTO_HIDDEN.store(true, Ordering::Release);
-        }
+    if s.auto_hide_ui && known && !hidden && !AUTO_HIDE_DONE.load(Ordering::Acquire) && running && t > 0.3 && !finished && HIDE_UI_READY.load(Ordering::Acquire) && toggle_game_ui() {
+        AUTO_HIDDEN.store(true, Ordering::Release);
     }
 }
 /// The UI is hidden because auto hide did it (so auto hide may show it again).

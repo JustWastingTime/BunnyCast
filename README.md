@@ -73,9 +73,11 @@ Settings are kept in `hachimi\bunnycast.json`.
 - **Game UI:** **Hide game UI during races** hides the game's UI when the gates
   open and shows it again once everyone has finished (for the win/lose scene).
   **Hide/show now** toggles it by hand. Both press Hachimi's own hide-UI key, so
-  Hachimi's **Hide ingame UI hotkey** setting must be on. After each ult
-  cut-in, BunnyCast quickly shows and re-hides the UI (a split-second flicker),
-  because a cut-in with the UI hidden leaves the skill popups small and centred.
+  Hachimi's **Hide ingame UI hotkey** setting must be on. BunnyCast presses it
+  only twice per race (gates open, finish). Hachimi's key hides whatever UI is
+  on at that moment, so extra presses during ults or screen changes could leave
+  it flipped (hidden before the race, shown during it). If that ever happens,
+  press the key once outside a race, or restart the game.
 - **Skip ult animations** (off by default): stops ult cut-ins from playing, so
   the race just carries on with the skill banner. **This is the only option that
   hooks the game.** It hooks `RaceSkillCutInReserveCreator.AddCutInInfo` (the

@@ -1,4 +1,6 @@
-**New in v1.2.0:** themes. Pick one of six built-in looks (Midnight, the original, plus Daylight, Neon, Carbon, Sakura and Broadcast) under **Theme** in BunnyCast's menu, or open the **Theme editor** to change every colour (team colours included), opacity and corners, and save your own. While the editor is open outside a race, a preview race plays on screen.
+**New in v1.2.1:** fixes the game UI getting flipped (hidden before the race with no Skip button, shown with ghosted copies during it, blank between Champions Meet races). BunnyCast now presses Hachimi's hide-UI key only when the gates open and at the finish, with no extra show/hide around ults. Skill popups after an ult may now sit smaller while the UI is hidden.
+
+**v1.2.0:** themes. Pick one of six built-in looks (Midnight, the original, plus Daylight, Neon, Carbon, Sakura and Broadcast) under **Theme** in BunnyCast's menu, or open the **Theme editor** to change every colour (team colours included), opacity and corners, and save your own. While the editor is open outside a race, a preview race plays on screen.
 
 **v1.1.0:** your own logo above the standings. Save a PNG as `bunnycast_logo.png` in the `hachimi` folder, then use **Show → Logo** and **Layout → Logo size**.
 

@@ -467,9 +467,6 @@ struct Race {
     f_cur_time: *mut c_void,      // RaceSimulateReader._curTime
     f_cached_ptr: *mut c_void,    // UnityEngine.Object.m_CachedPtr (0 = destroyed)
     reader: *mut c_void,          // RaceSimulateReader class
-    /// RaceManagerReplayBase and its IsPlayingCutIn getter (a plain read, the
-    /// same one Hachimi uses to pause its race slider during cut-ins)
-    cutin: Option<(*mut c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool)>,
 }
 unsafe impl Send for Race {}
 unsafe impl Sync for Race {}
@@ -557,12 +554,7 @@ unsafe fn init_race() -> Option<Race> {
         log("RaceManager classes not found");
         return None;
     }
-    let cutin = find_getter("umamusume.dll", "Gallop", "RaceManagerReplayBase", "get_IsPlayingCutIn");
-    if cutin.is_none() {
-        log("cut-in check not available (the UI refresh after ults is off)");
-    }
     let r = Race {
-        cutin,
         f_instance: find_instance_field(&il, race_manager),
         f_horse_manager: find_field(race_manager, "_horseManager"),
         f_reader: find_field(replay_manager, "_reader"),
@@ -585,26 +577,6 @@ unsafe fn init_race() -> Option<Race> {
     }
     log("race clock found");
     Some(r)
-}
-
-/// A no-argument bool getter: (class, MethodInfo, code pointer).
-unsafe fn find_getter(dll: &str, ns: &str, class: &str, name: &str) -> Option<(*mut c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool)> {
-    let k = find_class(dll, ns, class);
-    if k.is_null() {
-        return None;
-    }
-    let get: unsafe extern "C" fn(*mut c_void, *const c_char, i32) -> *mut c_void = sym("il2cpp_class_get_method_from_name")?;
-    let n = cstr(name);
-    let m = get(k, n.as_ptr(), 0);
-    if m.is_null() {
-        return None;
-    }
-    // MethodInfo starts with the method's code pointer
-    let code = *(m as *const *mut c_void);
-    if code.is_null() {
-        return None;
-    }
-    Some((k, m, std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool>(code)))
 }
 
 unsafe fn read_obj(obj: *mut c_void, field: *mut c_void) -> *mut c_void {
@@ -646,7 +618,6 @@ unsafe fn sample_inner() {
     let mut state = 1;
     let mut t = 0f32;
     let mut rm: *mut c_void = null_mut();
-    let was_cutin = CUTIN.swap(false, Ordering::AcqRel);
     if let Some(f) = api().get_static_field_value {
         f(r.f_instance, &mut rm as *mut _ as *mut c_void);
     }
@@ -672,20 +643,6 @@ unsafe fn sample_inner() {
                     }
                 }
             }
-            // This is the only call into game code (everything else is a field
-            // read). A game exception can't be caught from here and would take
-            // the game down, so only call it when it's needed (we hid the game
-            // UI and must refresh it after an ult) and the race is fully up.
-            let need_cutin = state == 6 && !safe_mode() && UI_HIDDEN.load(Ordering::Acquire) && AUTO_HIDDEN.load(Ordering::Acquire);
-            if let (true, Some((k, m, f))) = (need_cutin, r.cutin) {
-                if (r.il.class_is_assignable_from)(k, (r.il.object_get_class)(rm)) {
-                    let on = f(rm, m);
-                    CUTIN.store(on, Ordering::Release);
-                    if on != was_cutin {
-                        log(if on { "cut-in started" } else { "cut-in over" });
-                    }
-                }
-            }
         }
     }
     RACE_SCENE.store(state >= 3, Ordering::Release);
@@ -701,8 +658,6 @@ unsafe fn sample_inner() {
     IN_RACE.store(in_race, Ordering::Release);
 }
 
-/// A skill cut-in (ult animation) is playing right now.
-static CUTIN: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" fn sample_on_main_thread() {
     let _ = catch_unwind(|| unsafe { sample_inner() });
@@ -1681,7 +1636,6 @@ fn auto_hide_ui(in_race: bool, running: bool, t: f32) {
     let s = store::settings();
     let hidden = UI_HIDDEN.load(Ordering::Acquire);
     if !in_race {
-        *REFRESH.lock().unwrap() = Refresh::Idle;
         AUTO_HIDE_DONE.store(false, Ordering::Release);
         if hidden && AUTO_HIDDEN.swap(false, Ordering::AcqRel) {
             toggle_game_ui();
@@ -1704,52 +1658,16 @@ fn auto_hide_ui(in_race: bool, running: bool, t: f32) {
         toggle_game_ui();
         return;
     }
-    // Hiding the UI through an ult cut-in leaves the skill popups small and
-    // centred until the UI is shown and hidden again, so do that right after
-    // each cut-in (a split-second flicker). Shown and hidden with a few frames
-    // in between so the game lays the UI out again.
-    {
-        let mut rf = REFRESH.lock().unwrap();
-        let cutin = CUTIN.load(Ordering::Acquire);
-        match *rf {
-            Refresh::Idle if cutin && hidden => *rf = Refresh::InCutin,
-            Refresh::InCutin if !cutin => *rf = Refresh::ShowAt(Instant::now() + Duration::from_millis(150)),
-            Refresh::ShowAt(_) if cutin => *rf = Refresh::InCutin, // another ult right after: wait for that one too
-            Refresh::ShowAt(at) if Instant::now() >= at => {
-                *rf = Refresh::Idle;
-                if hidden && toggle_game_ui() {
-                    log("refreshing the game UI after a cut-in");
-                    *rf = Refresh::HideAt(Instant::now() + Duration::from_millis(120));
-                }
-            }
-            Refresh::HideAt(at) if Instant::now() >= at => {
-                *rf = Refresh::Idle;
-                if !UI_HIDDEN.load(Ordering::Acquire) {
-                    if finished && AUTO_HIDDEN.swap(false, Ordering::AcqRel) {
-                        AUTO_HIDE_DONE.store(true, Ordering::Release); // the race ended meanwhile: leave it shown
-                    } else {
-                        toggle_game_ui();
-                    }
-                }
-            }
-            _ => {}
-        }
-        if matches!(*rf, Refresh::HideAt(_)) {
-            return; // mid-refresh: the UI is briefly shown on purpose
-        }
-    }
+    // Only two presses per race: hide at the gates, show at the finish (or
+    // when the race leaves). Hachimi's key hides whatever UI is on at that
+    // moment and the next press brings back only that, so a press while the
+    // game has its UI off (an ult, a screen change) would leave every later
+    // press doing the opposite. No refreshes around ults for that reason.
     if s.auto_hide_ui && known && !hidden && !AUTO_HIDE_DONE.load(Ordering::Acquire) && running && t > 0.3 && !finished && HIDE_UI_READY.load(Ordering::Acquire) {
         if toggle_game_ui() {
             AUTO_HIDDEN.store(true, Ordering::Release);
         }
     }
 }
-enum Refresh {
-    Idle,
-    InCutin,
-    ShowAt(Instant),
-    HideAt(Instant),
-}
-static REFRESH: Mutex<Refresh> = Mutex::new(Refresh::Idle);
 /// The UI is hidden because auto hide did it (so auto hide may show it again).
 static AUTO_HIDDEN: AtomicBool = AtomicBool::new(false);

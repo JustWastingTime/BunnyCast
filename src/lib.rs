@@ -9,9 +9,10 @@
 //!     present callback),
 //!   * reads a few fields on the game's main thread, the same race objects
 //!     Hachimi's race playback slider reads
-//!     (RaceManager -> _horseManager -> _reader -> _curTime), and calls one
-//!     read-only getter (RaceManagerReplayBase.IsPlayingCutIn),
-//!   * for "Hide game UI", presses Hachimi's own hide-UI key for you.
+//!     (RaceManager -> _horseManager -> _reader -> _curTime),
+//!   * for race UI pieces ticked in the menu, once the gates open, finds them through field reads
+//!     (RaceManager -> RaceMainViewController -> _raceUI) and shrinks them to
+//!     scale 0 while the race runs, putting the scale back after; see race_ui.rs.
 //! It never writes game memory and sends nothing anywhere: no network use.
 //! The one exception is the opt-in "Skip ult animations" setting (off by
 //! default), which hooks the cut-in queue; see cutin_skip.rs.
@@ -24,6 +25,7 @@ pub mod overlay;
 pub mod race;
 pub mod store;
 pub mod theme;
+mod race_ui;
 #[cfg(windows)]
 mod render_d3d;
 
@@ -275,8 +277,6 @@ static GAME_READY: AtomicBool = AtomicBool::new(false);
 static SAMPLE_PENDING: AtomicBool = AtomicBool::new(false);
 static IN_RACE: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
-/// Hachimi's "Hide ingame UI hotkey" setting is on (checked every few seconds).
-static HIDE_UI_READY: AtomicBool = AtomicBool::new(false);
 static CLOCK_BITS: AtomicU32 = AtomicU32::new(0);
 static PREV_CLOCK_BITS: AtomicU32 = AtomicU32::new(0);
 /// When the last sample ran (ms since START).
@@ -397,11 +397,14 @@ pub fn draw_plan() -> Option<Plan> {
         return None;
     }
     let age = ms_now().saturating_sub(SAMPLED_MS.load(Ordering::Acquire)) as f32 / 1000.0;
+    // Until the race has really started, keep the overlay at the gates: while
+    // a race loads the game's clock jumps to the finish and back for a moment.
+    let started = RACE_STARTED.load(Ordering::Acquire);
     Some(Plan {
         key: format!("{}|{:?}", l.file, l.modified),
         race: l.race,
-        t,
-        running: RUNNING.load(Ordering::Acquire) && age < 0.5,
+        t: if started { t } else { 0.0 },
+        running: started && RUNNING.load(Ordering::Acquire) && age < 0.5,
         age,
         settings,
     })
@@ -467,9 +470,6 @@ struct Race {
     f_cur_time: *mut c_void,      // RaceSimulateReader._curTime
     f_cached_ptr: *mut c_void,    // UnityEngine.Object.m_CachedPtr (0 = destroyed)
     reader: *mut c_void,          // RaceSimulateReader class
-    /// RaceManagerReplayBase and its IsPlayingCutIn getter (a plain read, the
-    /// same one Hachimi uses to pause its race slider during cut-ins)
-    cutin: Option<(*mut c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool)>,
 }
 unsafe impl Send for Race {}
 unsafe impl Sync for Race {}
@@ -557,12 +557,7 @@ unsafe fn init_race() -> Option<Race> {
         log("RaceManager classes not found");
         return None;
     }
-    let cutin = find_getter("umamusume.dll", "Gallop", "RaceManagerReplayBase", "get_IsPlayingCutIn");
-    if cutin.is_none() {
-        log("cut-in check not available (the UI refresh after ults is off)");
-    }
     let r = Race {
-        cutin,
         f_instance: find_instance_field(&il, race_manager),
         f_horse_manager: find_field(race_manager, "_horseManager"),
         f_reader: find_field(replay_manager, "_reader"),
@@ -585,26 +580,6 @@ unsafe fn init_race() -> Option<Race> {
     }
     log("race clock found");
     Some(r)
-}
-
-/// A no-argument bool getter: (class, MethodInfo, code pointer).
-unsafe fn find_getter(dll: &str, ns: &str, class: &str, name: &str) -> Option<(*mut c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool)> {
-    let k = find_class(dll, ns, class);
-    if k.is_null() {
-        return None;
-    }
-    let get: unsafe extern "C" fn(*mut c_void, *const c_char, i32) -> *mut c_void = sym("il2cpp_class_get_method_from_name")?;
-    let n = cstr(name);
-    let m = get(k, n.as_ptr(), 0);
-    if m.is_null() {
-        return None;
-    }
-    // MethodInfo starts with the method's code pointer
-    let code = *(m as *const *mut c_void);
-    if code.is_null() {
-        return None;
-    }
-    Some((k, m, std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool>(code)))
 }
 
 unsafe fn read_obj(obj: *mut c_void, field: *mut c_void) -> *mut c_void {
@@ -646,7 +621,6 @@ unsafe fn sample_inner() {
     let mut state = 1;
     let mut t = 0f32;
     let mut rm: *mut c_void = null_mut();
-    let was_cutin = CUTIN.swap(false, Ordering::AcqRel);
     if let Some(f) = api().get_static_field_value {
         f(r.f_instance, &mut rm as *mut _ as *mut c_void);
     }
@@ -672,21 +646,14 @@ unsafe fn sample_inner() {
                     }
                 }
             }
-            // This is the only call into game code (everything else is a field
-            // read). A game exception can't be caught from here and would take
-            // the game down, so only call it when it's needed (we hid the game
-            // UI and must refresh it after an ult) and the race is fully up.
-            let need_cutin = state == 6 && !safe_mode() && UI_HIDDEN.load(Ordering::Acquire) && AUTO_HIDDEN.load(Ordering::Acquire);
-            if let (true, Some((k, m, f))) = (need_cutin, r.cutin) {
-                if (r.il.class_is_assignable_from)(k, (r.il.object_get_class)(rm)) {
-                    let on = f(rm, m);
-                    CUTIN.store(on, Ordering::Release);
-                    if on != was_cutin {
-                        log(if on { "cut-in started" } else { "cut-in over" });
-                    }
-                }
+            // (only touches the race UI while hiding, or to put hidden pieces back)
+            if !safe_mode() {
+                race_ui::apply(r, rm, state == 6 && HIDE_PIECES_NOW.load(Ordering::Acquire));
             }
         }
+    }
+    if state < 3 {
+        race_ui::left_race();
     }
     RACE_SCENE.store(state >= 3, Ordering::Release);
     let prev_state = CLOCK_STATE.swap(state, Ordering::AcqRel);
@@ -701,8 +668,6 @@ unsafe fn sample_inner() {
     IN_RACE.store(in_race, Ordering::Release);
 }
 
-/// A skill cut-in (ult animation) is playing right now.
-static CUTIN: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" fn sample_on_main_thread() {
     let _ = catch_unwind(|| unsafe { sample_inner() });
@@ -775,7 +740,6 @@ fn worker() {
     let mut pending_since: Option<Instant> = None;
     let mut was_in_race = false;
     let mut was_scene = false;
-    let mut last_cfg = Instant::now() - Duration::from_secs(10);
     loop {
         std::thread::sleep(Duration::from_millis(50));
         let _ = catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -790,10 +754,6 @@ fn worker() {
                     pending_since = None;
                 }
                 request_sample();
-            }
-            if last_cfg.elapsed() > Duration::from_secs(2) {
-                last_cfg = Instant::now();
-                HIDE_UI_READY.store(hide_ui_hotkey().0, Ordering::Release);
             }
             if GAME_READY.load(Ordering::Acquire) && SAFE_NOTICE.swap(false, Ordering::AcqRel) {
                 notify("BunnyCast: the game closed during a race last time. Safe mode is on (no UI hiding or ult skip) until you restart.");
@@ -811,7 +771,7 @@ fn worker() {
             was_in_race = in_race;
             let running = RUNNING.load(Ordering::Acquire);
             let t = f32::from_bits(CLOCK_BITS.load(Ordering::Acquire));
-            auto_hide_ui(in_race, running, t);
+            update_hide_pieces(in_race, running, t);
         }));
     }
 }
@@ -983,15 +943,14 @@ extern "C" fn sec_teams(ui: *mut c_void, _: *mut c_void) {
 
 extern "C" fn sec_gameui(ui: *mut c_void, _: *mut c_void) {
     let _ = catch_unwind(|| unsafe {
-        toggle(ui, "Hide game UI during races", |s| s.auto_hide_ui, |s, v| s.auto_hide_ui = v);
-        if small_button(ui, "Hide/show now") {
-            toggle_game_ui();
-            AUTO_HIDDEN.store(false, Ordering::Release);
-        }
-        if !HIDE_UI_READY.load(Ordering::Acquire) {
-            small(ui, "Turn on Hachimi's");
-            small(ui, "\"Hide ingame UI hotkey\" first");
-        }
+        small(ui, "Hide during races:");
+        toggle(ui, "Commentary", |s| s.hide_commentary, |s, v| s.hide_commentary = v);
+        toggle(ui, "Race progress (top bar)", |s| s.hide_progress, |s, v| s.hide_progress = v);
+        toggle(ui, "Umas on the left", |s| s.hide_umas, |s, v| s.hide_umas = v);
+        toggle(ui, "Buttons (Skip etc.)", |s| s.hide_buttons, |s, v| s.hide_buttons = v);
+        small(ui, "From the gates opening until");
+        small(ui, "the finish. The pre-race is");
+        small(ui, "left alone.");
         toggle(ui, "Skip ult animations", |s| s.skip_cutins, |s, v| s.skip_cutins = v);
         let s = store::settings();
         if s.skip_cutins {
@@ -1556,200 +1515,116 @@ extern "C" fn players_bottom(ui: *mut c_void, _: *mut c_void) {
 }
 
 // ---------------------------------------------------------------------------
-// Hide game UI: press Hachimi's own hide-UI key (Hachimi does the hiding)
+// When to hide the race UI pieces picked in the menu
 // ---------------------------------------------------------------------------
 
-#[cfg(windows)]
-#[link(name = "user32")]
-extern "system" {
-    fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
-    fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
-    fn IsWindowVisible(hwnd: isize) -> i32;
-    fn GetClassNameW(hwnd: isize, buf: *mut u16, len: i32) -> i32;
-    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
-    fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
-}
-#[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetCurrentProcessId() -> u32;
-}
+/// The race has really started: this race screen's clock was seen at the
+/// start (the gates, t near 0, not moving) and then ran on from there, a
+/// little at a time. While a race loads, the game's clock jumps from 0 to the
+/// finish and back to 0 in a fraction of a second; that jump is not a start.
+/// Cleared when the clock is back at the start or the race leaves the screen.
+/// The overlay stays at the gates (hidden) and no UI piece is touched until then.
+pub(crate) static RACE_STARTED: AtomicBool = AtomicBool::new(false);
+/// This race screen's clock was seen at the start (gates closed).
+static GATE_SEEN: AtomicBool = AtomicBool::new(false);
+/// Pieces may be hidden now: the race has started, it has a matching race
+/// file, and not everyone has finished. Once shown again at the finish (or a
+/// skip), they stay shown until the clock is back at the start.
+pub(crate) static HIDE_PIECES_NOW: AtomicBool = AtomicBool::new(false);
+static HIDE_DONE: AtomicBool = AtomicBool::new(false);
 
-#[cfg(windows)]
-static FOUND_HWND: Mutex<(isize, bool)> = Mutex::new((0, false));
-
-#[cfg(windows)]
-extern "system" fn enum_cb(hwnd: isize, _: isize) -> i32 {
-    unsafe {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid != GetCurrentProcessId() || IsWindowVisible(hwnd) == 0 {
-            return 1;
-        }
-        let mut buf = [0u16; 64];
-        let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
-        let is_unity = String::from_utf16_lossy(&buf[..n]) == "UnityWndClass";
-        if let Ok(mut f) = FOUND_HWND.lock() {
-            if is_unity {
-                *f = (hwnd, true);
-                return 0;
-            }
-            if f.0 == 0 {
-                f.0 = hwnd;
-            }
-        }
-        1
-    }
-}
-
-#[cfg(windows)]
-fn game_window() -> isize {
-    if let Ok(mut f) = FOUND_HWND.lock() {
-        *f = (0, false);
-    }
-    unsafe { EnumWindows(enum_cb, 0) };
-    FOUND_HWND.lock().map(|f| f.0).unwrap_or(0)
-}
-
-/// Reads hachimi/config.json: (hide-UI hotkey enabled, key code).
-/// A key anywhere in Hachimi's config (some live under "windows").
-fn find_key<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-    let o = v.as_object()?;
-    o.get(key).or_else(|| o.values().find_map(|c| find_key(c, key)))
-}
-
-fn hide_ui_hotkey() -> (bool, u32) {
-    let mut enabled = false;
-    let mut key = 0x2D; // VK_INSERT, Hachimi's default
-    let base = api().get_base_dir.map(|f| unsafe { f() }).filter(|p| !p.is_null());
-    if let Some(p) = base {
-        let dir = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
-        let path = std::path::Path::new(&dir).join("config.json");
-        if let Some(cfg) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
-            enabled = find_key(&cfg, "hide_ingame_ui_hotkey").and_then(|v| v.as_bool()).unwrap_or(false);
-            if let Some(k) = find_key(&cfg, "hide_ingame_ui_hotkey_bind").and_then(|v| v.as_u64()) {
-                key = k as u32;
-            }
-        }
-    }
-    (enabled, key)
-}
-
-#[cfg(not(windows))]
-fn toggle_game_ui() -> bool {
-    let (enabled, _) = hide_ui_hotkey();
-    if enabled {
-        UI_HIDDEN.fetch_xor(true, Ordering::AcqRel);
-        log("game UI toggled (test build)");
-    } else {
-        notify("Turn on \"Hide in-game UI hotkey\" in Hachimi's settings first");
-    }
-    enabled
-}
-
-#[cfg(windows)]
-fn toggle_game_ui() -> bool {
-    let (enabled, key) = hide_ui_hotkey();
-    if !enabled {
-        notify("Turn on \"Hide ingame UI hotkey\" in Hachimi's settings, or use Danger Zone > Toggle game UI");
-        return false;
-    }
-    let hwnd = game_window();
-    if hwnd == 0 {
-        notify("BunnyCast: game window not found");
-        return false;
-    }
-    UI_HIDDEN.fetch_xor(true, Ordering::AcqRel);
-    unsafe {
-        let scan = MapVirtualKeyW(key, 0) as isize;
-        const WM_KEYDOWN: u32 = 0x0100;
-        const WM_KEYUP: u32 = 0x0101;
-        PostMessageW(hwnd, WM_KEYDOWN, key as usize, 1 | (scan << 16));
-        PostMessageW(hwnd, WM_KEYUP, key as usize, 1 | (scan << 16) | (1 << 30) | (1 << 31));
-    }
-    true
-}
-
-/// Whether the game UI is hidden by our key presses (Hachimi's hide is a toggle).
-static UI_HIDDEN: AtomicBool = AtomicBool::new(false);
-/// This race's auto-hide is over (shown again at the finish); cleared when the race leaves.
-static AUTO_HIDE_DONE: AtomicBool = AtomicBool::new(false);
-
-/// Auto hide: hide the game UI when the gates open, show it again once everyone
-/// has finished (for the win/lose scene), or when the race leaves the screen.
-fn auto_hide_ui(in_race: bool, running: bool, t: f32) {
-    let s = store::settings();
-    let hidden = UI_HIDDEN.load(Ordering::Acquire);
-    if !in_race {
-        *REFRESH.lock().unwrap() = Refresh::Idle;
-        AUTO_HIDE_DONE.store(false, Ordering::Release);
-        if hidden && AUTO_HIDDEN.swap(false, Ordering::AcqRel) {
-            toggle_game_ui();
-        }
-        return;
-    }
+fn update_hide_pieces(in_race: bool, running: bool, t: f32) {
     let last_finish = store::CURRENT
         .lock()
         .unwrap()
         .as_ref()
         .filter(|l| file_matches(l, t))
-        .map(|l| l.race.runners.iter().map(|r| r.finish_time).filter(|f| f.is_finite()).fold(0.0f32, f32::max));
-    let finished = last_finish.is_some_and(|f| f > 0.0 && t >= f + 0.5);
-    // a race with no matching race file (e.g. a new kind of race horseACT
-    // didn't save) is left alone: the game UI is only hidden for races we know
-    let known = last_finish.is_some() && !safe_mode();
-    if hidden && AUTO_HIDDEN.load(Ordering::Acquire) && finished {
-        AUTO_HIDDEN.store(false, Ordering::Release);
-        AUTO_HIDE_DONE.store(true, Ordering::Release);
-        toggle_game_ui();
+        .map(|l| l.race.runners.iter().map(|r| r.finish_time).filter(|f| f.is_finite()).fold(0.0f32, f32::max))
+        .filter(|f| *f > 0.0);
+    race_gate_step(in_race, running, t, last_finish);
+}
+
+/// One worker tick of the race start / piece hiding logic above.
+fn race_gate_step(in_race: bool, running: bool, t: f32, last_finish: Option<f32>) {
+    let set = |a: &AtomicBool, v: bool| a.store(v, Ordering::Release);
+    if !in_race {
+        set(&GATE_SEEN, false);
+        set(&RACE_STARTED, false);
+        set(&HIDE_DONE, false);
+        set(&HIDE_PIECES_NOW, false);
         return;
     }
-    // Hiding the UI through an ult cut-in leaves the skill popups small and
-    // centred until the UI is shown and hidden again, so do that right after
-    // each cut-in (a split-second flicker). Shown and hidden with a few frames
-    // in between so the game lays the UI out again.
-    {
-        let mut rf = REFRESH.lock().unwrap();
-        let cutin = CUTIN.load(Ordering::Acquire);
-        match *rf {
-            Refresh::Idle if cutin && hidden => *rf = Refresh::InCutin,
-            Refresh::InCutin if !cutin => *rf = Refresh::ShowAt(Instant::now() + Duration::from_millis(150)),
-            Refresh::ShowAt(_) if cutin => *rf = Refresh::InCutin, // another ult right after: wait for that one too
-            Refresh::ShowAt(at) if Instant::now() >= at => {
-                *rf = Refresh::Idle;
-                if hidden && toggle_game_ui() {
-                    log("refreshing the game UI after a cut-in");
-                    *rf = Refresh::HideAt(Instant::now() + Duration::from_millis(120));
-                }
-            }
-            Refresh::HideAt(at) if Instant::now() >= at => {
-                *rf = Refresh::Idle;
-                if !UI_HIDDEN.load(Ordering::Acquire) {
-                    if finished && AUTO_HIDDEN.swap(false, Ordering::AcqRel) {
-                        AUTO_HIDE_DONE.store(true, Ordering::Release); // the race ended meanwhile: leave it shown
-                    } else {
-                        toggle_game_ui();
-                    }
-                }
-            }
-            _ => {}
+    if t < 0.2 {
+        // at the start: the gates (or the clock reset after the loading jump)
+        if !running {
+            set(&GATE_SEEN, true);
         }
-        if matches!(*rf, Refresh::HideAt(_)) {
-            return; // mid-refresh: the UI is briefly shown on purpose
+        if RACE_STARTED.swap(false, Ordering::AcqRel) {
+            log("race clock back at the start");
         }
+        set(&HIDE_DONE, false);
+    } else if !RACE_STARTED.load(Ordering::Acquire) && GATE_SEEN.load(Ordering::Acquire) && running && t <= 5.0 {
+        set(&RACE_STARTED, true);
+        log(&format!("race started (t={t:.1})"));
     }
-    if s.auto_hide_ui && known && !hidden && !AUTO_HIDE_DONE.load(Ordering::Acquire) && running && t > 0.3 && !finished && HIDE_UI_READY.load(Ordering::Acquire) {
-        if toggle_game_ui() {
-            AUTO_HIDDEN.store(true, Ordering::Release);
-        }
+    let was = HIDE_PIECES_NOW.load(Ordering::Acquire);
+    let past_end = last_finish.is_none_or(|f| t >= f + 0.5);
+    if was && past_end {
+        set(&HIDE_DONE, true);
+    }
+    let now = !safe_mode() && RACE_STARTED.load(Ordering::Acquire) && !HIDE_DONE.load(Ordering::Acquire) && !past_end;
+    if was != now {
+        set(&HIDE_PIECES_NOW, now);
+        log(&format!("race UI pieces: {} (t={t:.1})", if now { "hiding" } else { "showing again" }));
     }
 }
-enum Refresh {
-    Idle,
-    InCutin,
-    ShowAt(Instant),
-    HideAt(Instant),
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    fn now() -> (bool, bool) {
+        (RACE_STARTED.load(Ordering::Acquire), HIDE_PIECES_NOW.load(Ordering::Acquire))
+    }
+
+    /// What G's log showed (2026-12-22): while a race loads the clock reads
+    /// 0, jumps to about the finish time, then back to 0. Then the real race.
+    #[test]
+    fn loading_jump_is_not_a_start() {
+        let f = Some(98.8);
+        race_gate_step(false, false, 0.0, f);
+        race_gate_step(true, false, 0.0, f); // race loading, clock at 0
+        race_gate_step(true, true, 94.6, f); // the jump
+        assert_eq!(now(), (false, false), "jump to the finish must not start the race");
+        race_gate_step(true, false, 0.0, f); // back to 0
+        race_gate_step(false, false, 0.0, f); // first load leaves the screen
+        race_gate_step(true, false, 0.0, f); // second load
+        race_gate_step(true, true, 94.6, f);
+        race_gate_step(true, false, 0.0, f);
+        assert_eq!(now(), (false, false));
+        // gates open: the clock runs from 0
+        race_gate_step(true, true, 0.1, f);
+        race_gate_step(true, true, 0.35, f);
+        assert_eq!(now(), (true, true), "real start hides the pieces");
+        race_gate_step(true, false, 40.0, f); // paused mid-race
+        assert_eq!(now(), (true, true), "a pause keeps them hidden");
+        race_gate_step(true, true, 99.4, f); // everyone finished
+        assert_eq!(now(), (true, false), "shown again at the finish");
+        race_gate_step(true, true, 99.6, f);
+        assert_eq!(now(), (true, false), "and stays shown");
+        race_gate_step(false, false, 0.0, f);
+        assert_eq!(now(), (false, false));
+        // no matching race file: the race starts (overlay) but nothing is hidden
+        race_gate_step(true, false, 0.0, None);
+        race_gate_step(true, true, 0.5, None);
+        assert_eq!(now(), (true, false));
+        race_gate_step(false, false, 0.0, None);
+        // a skip from mid-race jumps to the end: shown again
+        race_gate_step(true, false, 0.0, f);
+        race_gate_step(true, true, 0.5, f);
+        race_gate_step(true, true, 20.0, f);
+        assert_eq!(now(), (true, true));
+        race_gate_step(true, true, 100.0, f);
+        assert_eq!(now(), (true, false));
+    }
 }
-static REFRESH: Mutex<Refresh> = Mutex::new(Refresh::Idle);
-/// The UI is hidden because auto hide did it (so auto hide may show it again).
-static AUTO_HIDDEN: AtomicBool = AtomicBool::new(false);

@@ -39,8 +39,11 @@ pub struct Settings {
     pub style: bool,
     /// player name as the main line, uma name under it
     pub players_first: bool,
-    /// hide the game's UI while a race runs (via Hachimi's hide-UI key)
-    pub auto_hide_ui: bool,
+    /// race UI pieces BunnyCast switches off while a race runs
+    pub hide_commentary: bool,
+    pub hide_progress: bool,
+    pub hide_umas: bool,
+    pub hide_buttons: bool,
     /// skip ult cut-ins (the only option that hooks the game; off by default)
     pub skip_cutins: bool,
     pub right: bool,
@@ -76,7 +79,10 @@ impl Default for Settings {
             highlights: true,
             style: true,
             players_first: false,
-            auto_hide_ui: true,
+            hide_commentary: true,
+            hide_progress: false,
+            hide_umas: true,
+            hide_buttons: false,
             skip_cutins: false,
             right: false,
             standings_y: 50,
@@ -124,7 +130,10 @@ pub fn load_settings(hachimi_dir: Option<&Path>) {
         s.highlights = b("highlights", s.highlights);
         s.style = b("style", s.style);
         s.players_first = b("playersFirst", s.players_first);
-        s.auto_hide_ui = b("autoHideUi", s.auto_hide_ui);
+        s.hide_commentary = b("hideCommentary", s.hide_commentary);
+        s.hide_progress = b("hideProgress", s.hide_progress);
+        s.hide_umas = b("hideUmas", s.hide_umas);
+        s.hide_buttons = b("hideButtons", s.hide_buttons);
         s.skip_cutins = b("skipCutins", s.skip_cutins);
         s.right = v["side"].as_str() == Some("right");
         s.standings_y = v["standingsY"].as_u64().unwrap_or(50).min(100) as u32;
@@ -195,7 +204,10 @@ fn save_settings() {
         "highlights": s.highlights,
         "style": s.style,
         "playersFirst": s.players_first,
-        "autoHideUi": s.auto_hide_ui,
+        "hideCommentary": s.hide_commentary,
+        "hideProgress": s.hide_progress,
+        "hideUmas": s.hide_umas,
+        "hideButtons": s.hide_buttons,
         "skipCutins": s.skip_cutins,
         "side": if s.right { "right" } else { "left" },
         "standingsY": s.standings_y,

@@ -23,9 +23,7 @@ You need Hachimi-Edge, and the horseACT plugin saving race files
    ```
    If you already have other plugins there, add it to the list, e.g.
    `["horseACT.dll", "hachimi_longshot.dll", "bunnycast.dll"]`.
-4. Optional, for hiding the game UI: in Hachimi's settings turn on
-   **Hide in-game UI hotkey** (the default key is Insert).
-5. Start the game. BunnyCast appears in Hachimi's menu.
+4. Start the game. BunnyCast appears in Hachimi's menu.
 
 Updating: replace `bunnycast.dll` with the new one while the game is closed.
 Settings are kept in `hachimi\bunnycast.json`.
@@ -70,19 +68,13 @@ Settings are kept in `hachimi\bunnycast.json`.
   players show a coloured stripe and team tag on the standings, and a ring in
   the team colour on the tracker. **Reset (tournament over)** clears everything
   (click twice).
-- **Game UI:** **Hide game UI during races** hides the game's UI when the gates
-  open and shows it again once everyone has finished (for the win/lose scene).
-  **Hide/show now** toggles it by hand. Both press Hachimi's own hide-UI key, so
-  Hachimi's **Hide ingame UI hotkey** setting must be on. BunnyCast presses it
-  only twice per race (gates open, finish). Hachimi's key hides whatever UI is
-  on at that moment, so extra presses during ults or screen changes could leave
-  it flipped (hidden before the race, shown during it). If that ever happens,
-  press the key once outside a race, or restart the game.
-- **Hide parts of the race UI** (in Game UI): after your first race this lists
-  the pieces of the game's race screen (commentary, the runner icons, ...). Tick
-  one and BunnyCast switches just that piece off in every race, so the rest,
-  such as Skip, stays usable. Use this instead of **Hide game UI during races**.
-  The list also goes to Hachimi's log ("race UI pieces").
+- **Game UI → Hide during races:** switch off single parts of the game's race
+  screen: **Commentary**, **Race progress (top bar)**, **Umas on the left** and
+  **Buttons (Skip etc.)**. They're hidden from the moment the gates open (the
+  same moment the tracker fades in) until everyone has finished, then shown
+  again. The race loading screen and the pre-race cutscene, with their Skip
+  button, are never touched. Each race, Hachimi's log lists the pieces found
+  and the group each went to ("race UI pieces").
 - **Skip ult animations** (off by default): stops ult cut-ins from playing, so
   the race just carries on with the skill banner. **This is the only option that
   hooks the game.** It hooks `RaceSkillCutInReserveCreator.AddCutInInfo` (the
@@ -119,17 +111,17 @@ example career races if you turned those off.
   turn on **Skip ult animations** (see above).
 - It doesn't write game memory. It reads a few fields (`RaceManager` →
   `_horseManager` → `_reader` → `_curTime`) on the game's main thread through
-  Hachimi's plugin API. Race UI pieces you tick are switched off with Unity's own
-  `GameObject.SetActive(false)`, the same kind of switch Hachimi's hide key uses;
-  nothing is switched off unless you tick it.
-- Game UI hiding only happens for races it has a matching race file for. A race
+  Hachimi's plugin API. Race UI pieces you tick are found through field reads
+  (`RaceManager` → `RaceMainViewController` → `_raceUI`) and switched off with
+  Unity's own `GameObject.SetActive(false)`, the same kind of switch Hachimi's
+  hide-UI key uses. Nothing is touched before the gates open, or unless ticked.
+- Race UI hiding only happens for races it has a matching race file for. A race
   it doesn't know (say, a new kind of race horseACT didn't save) is left alone.
 - **Safe mode:** if the game closed while a race was on screen, the next session
   starts in safe mode: no UI hiding, no ult skip, no calls into game code (the
   overlay still works). The menu says so; restart the game or press
   **Leave safe mode** to go back to normal.
 - **No network use at all.** It only reads horseACT's race files on your PC.
-- Hide game UI just presses Hachimi's own hide-UI key for you.
 
 It still runs inside the game like any Hachimi plugin, so it is not zero contact
 with the game.
@@ -149,7 +141,7 @@ Testing without the game:
 
 - `examples/fake_host.rs` pretends to be Hachimi with a running race (gates
   open, an ult cut-in, a pause). It checks the clock, the menu, file loading,
-  the game-UI hiding and the ult skip.
+  the menu and the ult skip.
 - `examples/preview.rs` draws the in-game overlay to an image on the CPU from a
   race file at a chosen time.
 

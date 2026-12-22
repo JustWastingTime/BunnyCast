@@ -1,5 +1,8 @@
-//! Hide single pieces of the game's race UI (commentary, the runner icons on
-//! the left, ...) while leaving the rest, such as the Skip button, alone.
+//! Hide single pieces of the game's race UI (commentary, the race progress
+//! bar, the umas on the left, the buttons) while leaving the rest alone.
+//!
+//! Only from the gates opening until the finish (see HIDE_PIECES_NOW): nothing
+//! in the race UI is read or touched while the race loads or in the pre-race.
 //!
 //! No hooks. On the game's main thread (the same scheduled call that reads the
 //! race clock) BunnyCast finds the race screen's `Gallop.RaceUI` through field
@@ -52,8 +55,41 @@ unsafe impl Send for State {}
 
 static STATE: Mutex<State> = Mutex::new(State { race_ui: null_mut(), fields: vec![], hidden: vec![] });
 
-/// Piece names seen in the last race, for the menu.
-pub static NAMES: Mutex<Vec<String>> = Mutex::new(vec![]);
+/// The menu's groups. A piece belongs to a group by its field name in the
+/// game's RaceUI; the names are matched loosely since we can't see them
+/// ahead of time. Every race logs which piece went to which group.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Group {
+    Buttons,
+    Commentary,
+    Progress,
+    Umas,
+}
+
+fn group_of(field: &str) -> Option<Group> {
+    let n = field.to_ascii_lowercase();
+    let has = |w: &[&str]| w.iter().any(|x| n.contains(x));
+    if has(&["skip", "button", "btn", "speed", "pause"]) {
+        Some(Group::Buttons)
+    } else if has(&["jikkyo", "comment", "message", "telop", "subtitle"]) {
+        Some(Group::Commentary)
+    } else if has(&["progress", "phase", "minimap", "map", "course", "distance", "remain", "section"]) {
+        Some(Group::Progress)
+    } else if has(&["rank", "order", "position", "chara", "horse", "icon", "place", "face"]) {
+        Some(Group::Umas)
+    } else {
+        None
+    }
+}
+
+fn wanted(g: Group, s: &store::Settings) -> bool {
+    match g {
+        Group::Buttons => s.hide_buttons,
+        Group::Commentary => s.hide_commentary,
+        Group::Progress => s.hide_progress,
+        Group::Umas => s.hide_umas,
+    }
+}
 
 unsafe fn init(r: &Race) -> Option<Ui> {
     let icall: unsafe extern "C" fn(*const c_char) -> *mut c_void = sym("il2cpp_resolve_icall")?;
@@ -184,8 +220,13 @@ unsafe fn piece_object(r: &Race, ui: &Ui, value: *mut c_void) -> Option<(*mut c_
     None
 }
 
-/// Runs on every sample while the race scene is up (main thread).
+/// Runs on every sample while a race is on screen (main thread).
 pub(crate) unsafe fn apply(r: &Race, rm: *mut c_void) {
+    let now = crate::HIDE_PIECES_NOW.load(std::sync::atomic::Ordering::Acquire);
+    let mut st = STATE.lock().unwrap();
+    if !now && st.hidden.is_empty() {
+        return; // before the gates, or after the finish with nothing to undo
+    }
     let Some(ui) = UI.get_or_init(|| init(r)).as_ref() else { return };
     let main_view = read_obj(rm, ui.f_main_view);
     if main_view.is_null() || !is_alive(r, main_view) || !(r.il.class_is_assignable_from)(ui.main_view_class, (r.il.object_get_class)(main_view)) {
@@ -195,42 +236,28 @@ pub(crate) unsafe fn apply(r: &Race, rm: *mut c_void) {
     if race_ui.is_null() || !is_alive(r, race_ui) || !(r.il.class_is_assignable_from)(ui.race_ui_class, (r.il.object_get_class)(race_ui)) {
         return;
     }
-    let mut st = STATE.lock().unwrap();
-    let mut pieces: Vec<Piece> = vec![];
     if st.race_ui != race_ui {
-        // a new race screen: list its pieces once (also to the log, to help pick)
+        // a new race screen: list its pieces once (and log them, to check the groups)
         st.race_ui = race_ui;
         st.hidden.clear();
         log("race UI pieces: reading the race screen");
         let (fields, other) = list_fields(r, ui, race_ui);
         st.fields = fields;
         log(&format!("race UI other fields: {}", other.join(", ")));
-        let mut lines = vec![];
-        for (f, name) in &st.fields {
-            match piece_object(r, ui, read_obj(race_ui, *f)) {
-                Some((_, kind)) => lines.push(format!("{name} ({kind})")),
-                None => lines.push(format!("{name}: empty")),
-            }
-        }
+        let lines: Vec<String> = st.fields.iter().map(|(_, n)| format!("{n} -> {:?}", group_of(n))).collect();
         log(&format!("race UI pieces ({}): {}", st.fields.len(), lines.join(", ")));
     }
+    let s = store::settings();
+    let mut pieces: Vec<Piece> = vec![];
     for (f, name) in &st.fields {
         if let Some((go, _)) = piece_object(r, ui, read_obj(race_ui, *f)) {
             pieces.push(Piece { name: name.clone(), go });
         }
     }
-    {
-        let mut names = NAMES.lock().unwrap();
-        let now: Vec<String> = pieces.iter().map(|p| p.name.clone()).collect();
-        if *names != now {
-            *names = now;
-        }
-    }
-    let hide = &store::settings().hide_pieces;
     for p in &pieces {
-        let want_hidden = hide.contains(&p.name);
+        let hide = now && group_of(&p.name).is_some_and(|g| wanted(g, &s));
         let ours = st.hidden.contains(&p.go);
-        if want_hidden {
+        if hide {
             if (ui.active_self)(p.go) {
                 (ui.set_active)(p.go, false);
                 if !ours {
@@ -238,10 +265,13 @@ pub(crate) unsafe fn apply(r: &Race, rm: *mut c_void) {
                 }
             }
         } else if ours {
-            // unticked: give back only what BunnyCast took away
+            // finished, or unticked: give back only what BunnyCast took away
             (ui.set_active)(p.go, true);
             st.hidden.retain(|g| *g != p.go);
         }
+    }
+    if !now {
+        st.hidden.clear(); // anything left wasn't found again (gone with its object)
     }
 }
 

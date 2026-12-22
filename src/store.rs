@@ -39,12 +39,13 @@ pub struct Settings {
     pub style: bool,
     /// player name as the main line, uma name under it
     pub players_first: bool,
-    /// hide the game's UI while a race runs (via Hachimi's hide-UI key)
-    pub auto_hide_ui: bool,
+    /// race UI pieces BunnyCast switches off while a race runs
+    pub hide_commentary: bool,
+    pub hide_progress: bool,
+    pub hide_umas: bool,
+    pub hide_buttons: bool,
     /// skip ult cut-ins (the only option that hooks the game; off by default)
     pub skip_cutins: bool,
-    /// race UI pieces (RaceUI field names) BunnyCast switches off in races
-    pub hide_pieces: Vec<String>,
     pub right: bool,
     pub standings_y: u32, // percent: 0 top, 50 middle, 100 bottom
     pub scale: u32,   // percent
@@ -78,9 +79,11 @@ impl Default for Settings {
             highlights: true,
             style: true,
             players_first: false,
-            auto_hide_ui: true,
+            hide_commentary: true,
+            hide_progress: false,
+            hide_umas: true,
+            hide_buttons: false,
             skip_cutins: false,
-            hide_pieces: vec![],
             right: false,
             standings_y: 50,
             scale: 100,
@@ -127,11 +130,11 @@ pub fn load_settings(hachimi_dir: Option<&Path>) {
         s.highlights = b("highlights", s.highlights);
         s.style = b("style", s.style);
         s.players_first = b("playersFirst", s.players_first);
-        s.auto_hide_ui = b("autoHideUi", s.auto_hide_ui);
+        s.hide_commentary = b("hideCommentary", s.hide_commentary);
+        s.hide_progress = b("hideProgress", s.hide_progress);
+        s.hide_umas = b("hideUmas", s.hide_umas);
+        s.hide_buttons = b("hideButtons", s.hide_buttons);
         s.skip_cutins = b("skipCutins", s.skip_cutins);
-        if let Some(a) = v["hidePieces"].as_array() {
-            s.hide_pieces = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
-        }
         s.right = v["side"].as_str() == Some("right");
         s.standings_y = v["standingsY"].as_u64().unwrap_or(50).min(100) as u32;
         s.scale = v["scale"].as_u64().unwrap_or(100).clamp(50, 200) as u32;
@@ -201,9 +204,11 @@ fn save_settings() {
         "highlights": s.highlights,
         "style": s.style,
         "playersFirst": s.players_first,
-        "autoHideUi": s.auto_hide_ui,
+        "hideCommentary": s.hide_commentary,
+        "hideProgress": s.hide_progress,
+        "hideUmas": s.hide_umas,
+        "hideButtons": s.hide_buttons,
         "skipCutins": s.skip_cutins,
-        "hidePieces": s.hide_pieces,
         "side": if s.right { "right" } else { "left" },
         "standingsY": s.standings_y,
         "scale": s.scale,

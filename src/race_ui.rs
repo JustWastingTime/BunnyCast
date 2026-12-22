@@ -124,9 +124,14 @@ unsafe fn name_of(p: *const c_char) -> String {
     }
 }
 
-/// RaceUI's instance fields (its own and its game base classes').
-unsafe fn list_fields(r: &Race, ui: &Ui, race_ui: *mut c_void) -> Vec<(*mut c_void, String)> {
+/// RaceUI's instance fields (its own and its game base classes') whose
+/// declared type is a Component or GameObject, so their value is always an
+/// object reference. Fields of any other type (numbers, structs, lists) are
+/// only named in the log and never read: reading a number as an object
+/// pointer is what crashed the first test build.
+unsafe fn list_fields(r: &Race, ui: &Ui, race_ui: *mut c_void) -> (Vec<(*mut c_void, String)>, Vec<String>) {
     let mut out = vec![];
+    let mut other = vec![];
     let mut class = (r.il.object_get_class)(race_ui);
     for _ in 0..4 {
         if class.is_null() || name_of((ui.class_get_name)(class)) == "MonoBehaviour" {
@@ -138,13 +143,26 @@ unsafe fn list_fields(r: &Race, ui: &Ui, race_ui: *mut c_void) -> Vec<(*mut c_vo
             if f.is_null() {
                 break;
             }
-            if (r.il.field_get_flags)(f) & FIELD_ATTRIBUTE_STATIC == 0 {
-                out.push((f, name_of((ui.field_get_name)(f))));
+            if (r.il.field_get_flags)(f) & FIELD_ATTRIBUTE_STATIC != 0 {
+                continue;
+            }
+            let name = name_of((ui.field_get_name)(f));
+            let ty = (r.il.field_get_type)(f);
+            let k = if ty.is_null() { null_mut() } else { (r.il.class_from_type)(ty) };
+            if k.is_null() {
+                other.push(name);
+                continue;
+            }
+            let kind = name_of((ui.class_get_name)(k));
+            if (r.il.class_is_assignable_from)(ui.component, k) || (r.il.class_is_assignable_from)(ui.game_object, k) {
+                out.push((f, name));
+            } else {
+                other.push(format!("{name}: {kind}"));
             }
         }
         class = (r.il.class_get_parent)(class);
     }
-    out
+    (out, other)
 }
 
 /// The GameObject behind a field's value, if it is a live component or object.
@@ -183,14 +201,15 @@ pub(crate) unsafe fn apply(r: &Race, rm: *mut c_void) {
         // a new race screen: list its pieces once (also to the log, to help pick)
         st.race_ui = race_ui;
         st.hidden.clear();
-        st.fields = list_fields(r, ui, race_ui);
+        log("race UI pieces: reading the race screen");
+        let (fields, other) = list_fields(r, ui, race_ui);
+        st.fields = fields;
+        log(&format!("race UI other fields: {}", other.join(", ")));
         let mut lines = vec![];
         for (f, name) in &st.fields {
-            let v = read_obj(race_ui, *f);
-            match piece_object(r, ui, v) {
+            match piece_object(r, ui, read_obj(race_ui, *f)) {
                 Some((_, kind)) => lines.push(format!("{name} ({kind})")),
-                None if v.is_null() => lines.push(format!("{name}: empty")),
-                None => lines.push(format!("{name}: {} (not a UI object)", name_of((ui.class_get_name)((r.il.object_get_class)(v))))),
+                None => lines.push(format!("{name}: empty")),
             }
         }
         log(&format!("race UI pieces ({}): {}", st.fields.len(), lines.join(", ")));

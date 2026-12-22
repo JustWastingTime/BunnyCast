@@ -52,6 +52,7 @@ struct Ui {
     main_view_class: *mut c_void,
     race_ui_class: *mut c_void,
     component: *mut c_void,
+    game_object: *mut c_void,
     /// RaceManager field holding the RaceMainViewController
     f_main_view: *mut c_void,
     /// RaceMainViewController._raceUI
@@ -59,6 +60,8 @@ struct Ui {
     /// (menu option, RaceUI field) for every name above that the game has
     pieces: Vec<(Want, *mut c_void)>,
     get_transform: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    /// GameObject.transform (some buttons are GameObject fields)
+    go_transform: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     get_scale: unsafe extern "C" fn(*mut c_void, *mut Vec3),
     set_scale: unsafe extern "C" fn(*mut c_void, *const Vec3),
 }
@@ -89,7 +92,8 @@ unsafe fn init(r: &Race) -> Option<Ui> {
     let main_view_class = find_class("umamusume.dll", "Gallop", "RaceMainViewController");
     let race_ui_class = find_class("umamusume.dll", "Gallop", "RaceUI");
     let component = find_class("UnityEngine.CoreModule.dll", "UnityEngine", "Component");
-    if main_view_class.is_null() || race_ui_class.is_null() || component.is_null() {
+    let game_object = find_class("UnityEngine.CoreModule.dll", "UnityEngine", "GameObject");
+    if main_view_class.is_null() || race_ui_class.is_null() || component.is_null() || game_object.is_null() {
         log("race UI pieces: classes not found");
         return None;
     }
@@ -123,8 +127,17 @@ unsafe fn init(r: &Race) -> Option<Ui> {
         log("race UI pieces: RaceManager -> RaceMainViewController -> _raceUI not found");
         return None;
     }
-    // only fields that exist and are declared as a Component (an object
-    // reference with a transform); anything else is left alone
+    let go_transform = {
+        let p = icall(c"UnityEngine.GameObject::get_transform()".as_ptr());
+        if p.is_null() {
+            log("race UI pieces: GameObject.transform not found, GameObject pieces skipped");
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> *mut c_void>(p))
+        }
+    };
+    // only fields that exist and are declared as a Component or GameObject
+    // (an object reference with a transform); anything else is left alone
     let groups: [(&[&str], Want); 4] = [
         (COMMENTARY, |s| s.hide_commentary),
         (PROGRESS, |s| s.hide_progress),
@@ -139,7 +152,8 @@ unsafe fn init(r: &Race) -> Option<Ui> {
             let f = find_field_deep(r, race_ui_class, n);
             let ty = if f.is_null() { std::ptr::null() } else { (r.il.field_get_type)(f) };
             let k = if ty.is_null() { null_mut() } else { (r.il.class_from_type)(ty) };
-            if !k.is_null() && (r.il.field_get_flags)(f) & FIELD_ATTRIBUTE_STATIC == 0 && (r.il.class_is_assignable_from)(component, k) {
+            let is_go = !k.is_null() && go_transform.is_some() && (r.il.class_is_assignable_from)(game_object, k);
+            if !k.is_null() && (r.il.field_get_flags)(f) & FIELD_ATTRIBUTE_STATIC == 0 && ((r.il.class_is_assignable_from)(component, k) || is_go) {
                 pieces.push((want, f));
             } else if f.is_null() {
                 missing.push(format!("{n} (no such field)"));
@@ -150,15 +164,17 @@ unsafe fn init(r: &Race) -> Option<Ui> {
         }
     }
     if !missing.is_empty() {
-        log(&format!("race UI pieces: not in this game version, skipped: {}", missing.join(", ")));
+        log(&format!("race UI pieces: skipped: {}", missing.join(", ")));
     }
     let ui = Ui {
         main_view_class,
         race_ui_class,
         component,
+        game_object,
         f_main_view,
         f_race_ui,
         pieces,
+        go_transform,
         get_transform: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> *mut c_void>(ic(c"UnityEngine.Component::get_transform()")?),
         get_scale: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut Vec3)>(ic(c"UnityEngine.Transform::get_localScale_Injected(UnityEngine.Vector3&)")?),
         set_scale: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *const Vec3)>(ic(c"UnityEngine.Transform::set_localScale_Injected(UnityEngine.Vector3&)")?),
@@ -184,12 +200,19 @@ unsafe fn find_field_deep(r: &Race, class: *mut c_void, name: &str) -> *mut c_vo
     null_mut()
 }
 
-/// The live transform of a piece (a Component field's value), or None.
+/// The live transform of a piece (a Component or GameObject field's value), or None.
 unsafe fn transform_of(r: &Race, ui: &Ui, value: *mut c_void) -> Option<*mut c_void> {
-    if value.is_null() || !is_alive(r, value) || !(r.il.class_is_assignable_from)(ui.component, (r.il.object_get_class)(value)) {
+    if value.is_null() || !is_alive(r, value) {
         return None;
     }
-    let t = (ui.get_transform)(value);
+    let k = (r.il.object_get_class)(value);
+    let t = if (r.il.class_is_assignable_from)(ui.component, k) {
+        (ui.get_transform)(value)
+    } else if let (true, Some(f)) = ((r.il.class_is_assignable_from)(ui.game_object, k), ui.go_transform) {
+        f(value)
+    } else {
+        return None;
+    };
     (!t.is_null() && is_alive(r, t)).then_some(t)
 }
 

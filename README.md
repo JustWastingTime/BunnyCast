@@ -112,9 +112,10 @@ example career races if you turned those off.
 - It doesn't write game memory. It reads a few fields (`RaceManager` →
   `_horseManager` → `_reader` → `_curTime`) on the game's main thread through
   Hachimi's plugin API. Race UI pieces you tick are found through field reads
-  (`RaceManager` → `RaceMainViewController` → `_raceUI`) and switched off with
-  Unity's own `GameObject.SetActive(false)`, the same kind of switch Hachimi's
-  hide-UI key uses. Nothing is touched before the gates open, or unless ticked.
+  (`RaceManager` → `RaceMainViewController` → `_raceUI`, then only the named
+  pieces) and shrunk to scale 0 while the race runs, with the scale put back
+  afterwards. Nothing is switched off, and nothing is touched before the gates
+  open or unless ticked.
 - Race UI hiding only happens for races it has a matching race file for. A race
   it doesn't know (say, a new kind of race horseACT didn't save) is left alone.
 - **Safe mode:** if the game closed while a race was on screen, the next session

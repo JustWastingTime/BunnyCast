@@ -11,8 +11,8 @@
 //!     Hachimi's race playback slider reads
 //!     (RaceManager -> _horseManager -> _reader -> _curTime),
 //!   * for race UI pieces ticked in the menu, once the gates open, finds them through field reads
-//!     (RaceManager -> RaceMainViewController -> _raceUI) and switches them off
-//!     with Unity's GameObject.SetActive(false); see race_ui.rs.
+//!     (RaceManager -> RaceMainViewController -> _raceUI) and shrinks them to
+//!     scale 0 while the race runs, putting the scale back after; see race_ui.rs.
 //! It never writes game memory and sends nothing anywhere: no network use.
 //! The one exception is the opt-in "Skip ult animations" setting (off by
 //! default), which hooks the cut-in queue; see cutin_skip.rs.
@@ -643,8 +643,9 @@ unsafe fn sample_inner() {
                     }
                 }
             }
-            if state == 6 && !safe_mode() {
-                race_ui::apply(r, rm);
+            // (only touches the race UI while hiding, or to put hidden pieces back)
+            if !safe_mode() {
+                race_ui::apply(r, rm, state == 6 && HIDE_PIECES_NOW.load(Ordering::Acquire));
             }
         }
     }
@@ -1514,26 +1515,50 @@ extern "C" fn players_bottom(ui: *mut c_void, _: *mut c_void) {
 // When to hide the race UI pieces picked in the menu
 // ---------------------------------------------------------------------------
 
-/// Pieces may be hidden now: the gates have opened (the same moment the
-/// tracker fades in), the race has a matching race file, and not everyone has
-/// finished yet. Nothing in the race UI is touched before that, so the
-/// lineup, the pre-race cutscene and their Skip button are left alone.
+/// Pieces may be hidden now. Only once this race's clock has been seen at
+/// the start (the gates, t near 0) and is then running, while the race has a
+/// matching race file, until everyone has finished. A clock that comes up
+/// already past the start (a value left over while the race loads, a replay
+/// opened midway) never hides anything. Nothing in the race UI is touched
+/// before that, so the loading screen, the pre-race cutscene and their Skip
+/// button are left alone. Once shown again after the finish, it stays shown
+/// for the rest of that race screen.
 pub(crate) static HIDE_PIECES_NOW: AtomicBool = AtomicBool::new(false);
+/// This race screen's clock was seen at the start (gates closed).
+static GATE_SEEN: AtomicBool = AtomicBool::new(false);
+/// This race screen's hiding is over (finished, or the clock went back).
+static HIDE_DONE: AtomicBool = AtomicBool::new(false);
 
 fn update_hide_pieces(in_race: bool, running: bool, t: f32) {
-    let now = in_race && !safe_mode() && {
-        let last_finish = store::CURRENT
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|l| file_matches(l, t))
-            .map(|l| l.race.runners.iter().map(|r| r.finish_time).filter(|f| f.is_finite()).fold(0.0f32, f32::max));
-        match last_finish {
-            Some(f) => t >= 0.3 && (f <= 0.0 || t < f + 0.5) && (running || HIDE_PIECES_NOW.load(Ordering::Acquire)),
-            None => false,
-        }
-    };
-    if HIDE_PIECES_NOW.swap(now, Ordering::AcqRel) != now {
-        log(if now { "race UI pieces: hiding (gates open)" } else { "race UI pieces: showing again" });
+    if !in_race {
+        GATE_SEEN.store(false, Ordering::Release);
+        HIDE_DONE.store(false, Ordering::Release);
+        HIDE_PIECES_NOW.store(false, Ordering::Release);
+        return;
+    }
+    let was = HIDE_PIECES_NOW.load(Ordering::Acquire);
+    if t < 0.2 && !running {
+        GATE_SEEN.store(true, Ordering::Release);
+    }
+    let last_finish = store::CURRENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|l| file_matches(l, t))
+        .map(|l| l.race.runners.iter().map(|r| r.finish_time).filter(|f| f.is_finite()).fold(0.0f32, f32::max))
+        .filter(|f| *f > 0.0);
+    let past_end = last_finish.is_none_or(|f| t >= f + 0.5);
+    if was && (past_end || t < 0.2) {
+        HIDE_DONE.store(true, Ordering::Release);
+    }
+    let now = !safe_mode()
+        && GATE_SEEN.load(Ordering::Acquire)
+        && !HIDE_DONE.load(Ordering::Acquire)
+        && t >= 0.3
+        && !past_end
+        && (running || was);
+    if was != now {
+        HIDE_PIECES_NOW.store(now, Ordering::Release);
+        log(&format!("race UI pieces: {} (t={t:.1})", if now { "hiding" } else { "showing again" }));
     }
 }

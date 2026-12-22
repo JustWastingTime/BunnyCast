@@ -1,4 +1,8 @@
-**New in v1.2.1:** hide single parts of the race UI. **Game UI → Hide during races** has Commentary, Race progress (top bar), Umas on the left and Buttons (Skip etc.). They're hidden from the gates opening until the finish; the pre-race cutscene and its Skip button are left alone. This replaces **Hide game UI during races** and its use of Hachimi's hide-UI key, which could leave the UI flipped (hidden before the race, shown during it).
+**New in v1.3.0:** hide single parts of the game's race UI. **Game UI → Hide during races** has **Commentary**, **Race progress (top bar)**, **Umas on the left** and **Buttons (Skip etc.)**. Ticked parts are hidden from the moment the race starts (when the tracker fades in) until the finish. The loading screen and the pre-race cutscene, with their Skip button, are left alone. Commentary and Umas on the left are on by default.
+
+**Removed:** **Hide game UI during races** and **Hide/show now**. They used Hachimi's hide-UI key, which hid Skip too and could leave the UI flipped (hidden before the race, shown during it). You no longer need Hachimi's **Hide in-game UI hotkey** setting for BunnyCast.
+
+**Also fixed:** the overlay no longer flashes for a moment while a race loads.
 
 **v1.2.0:** themes. Pick one of six built-in looks (Midnight, the original, plus Daylight, Neon, Carbon, Sakura and Broadcast) under **Theme** in BunnyCast's menu, or open the **Theme editor** to change every colour (team colours included), opacity and corners, and save your own. While the editor is open outside a race, a preview race plays on screen.
 

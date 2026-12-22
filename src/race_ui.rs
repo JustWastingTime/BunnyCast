@@ -25,7 +25,17 @@ use crate::{find_class, find_field, is_alive, log, read_obj, store, sym, Race, F
 const COMMENTARY: &[&str] = &["_jikkyouWindowGroup"];
 const PROGRESS: &[&str] = &["_minimap"];
 const UMAS: &[&str] = &["_rankUIRoot"];
-const BUTTONS: &[&str] = &["_skipBtn", "_pauseBtn", "_fastForwardUI", "_changeCameraBtn", "_photoButton", "_changeMarkerVisibleButton"];
+const BUTTONS: &[&str] = &[
+    "_skipBtn",
+    "_skipButtonCommon",
+    "_pauseBtn",
+    "_pauseButtonCommon",
+    "_fastForwardUI",
+    "_changeCameraBtn",
+    "_cameraButtonCommon",
+    "_photoButton",
+    "_changeMarkerVisibleButton",
+];
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Debug)]

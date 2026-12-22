@@ -122,16 +122,20 @@ unsafe fn init(r: &Race) -> Option<Ui> {
         (BUTTONS, |s| s.hide_buttons),
     ];
     let mut pieces: Vec<(Want, *mut c_void)> = vec![];
-    let mut missing = vec![];
+    let mut missing: Vec<String> = vec![];
+    let class_name: unsafe extern "C" fn(*mut c_void) -> *const c_char = sym("il2cpp_class_get_name")?;
     for (names, want) in groups {
         for n in names {
-            let f = find_field(race_ui_class, n);
+            let f = find_field_deep(r, race_ui_class, n);
             let ty = if f.is_null() { std::ptr::null() } else { (r.il.field_get_type)(f) };
             let k = if ty.is_null() { null_mut() } else { (r.il.class_from_type)(ty) };
             if !k.is_null() && (r.il.field_get_flags)(f) & FIELD_ATTRIBUTE_STATIC == 0 && (r.il.class_is_assignable_from)(component, k) {
                 pieces.push((want, f));
+            } else if f.is_null() {
+                missing.push(format!("{n} (no such field)"));
             } else {
-                missing.push(*n);
+                let ty = if k.is_null() { "?".to_string() } else { CStr::from_ptr(class_name(k)).to_string_lossy().into_owned() };
+                missing.push(format!("{n} (type {ty})"));
             }
         }
     }
@@ -151,6 +155,23 @@ unsafe fn init(r: &Race) -> Option<Ui> {
     };
     log(&format!("race UI pieces: ready ({} pieces)", ui.pieces.len()));
     Some(ui)
+}
+
+/// A field by name on the class or one of its base classes (some RaceUI
+/// buttons are declared on a base class).
+unsafe fn find_field_deep(r: &Race, class: *mut c_void, name: &str) -> *mut c_void {
+    let mut k = class;
+    for _ in 0..6 {
+        if k.is_null() {
+            break;
+        }
+        let f = find_field(k, name);
+        if !f.is_null() {
+            return f;
+        }
+        k = (r.il.class_get_parent)(k);
+    }
+    null_mut()
 }
 
 /// The live transform of a piece (a Component field's value), or None.

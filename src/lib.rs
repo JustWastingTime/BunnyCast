@@ -397,11 +397,14 @@ pub fn draw_plan() -> Option<Plan> {
         return None;
     }
     let age = ms_now().saturating_sub(SAMPLED_MS.load(Ordering::Acquire)) as f32 / 1000.0;
+    // Until the race has really started, keep the overlay at the gates: while
+    // a race loads the game's clock jumps to the finish and back for a moment.
+    let started = RACE_STARTED.load(Ordering::Acquire);
     Some(Plan {
         key: format!("{}|{:?}", l.file, l.modified),
         race: l.race,
-        t,
-        running: RUNNING.load(Ordering::Acquire) && age < 0.5,
+        t: if started { t } else { 0.0 },
+        running: started && RUNNING.load(Ordering::Acquire) && age < 0.5,
         age,
         settings,
     })
@@ -1515,31 +1518,22 @@ extern "C" fn players_bottom(ui: *mut c_void, _: *mut c_void) {
 // When to hide the race UI pieces picked in the menu
 // ---------------------------------------------------------------------------
 
-/// Pieces may be hidden now. Only once this race's clock has been seen at
-/// the start (the gates, t near 0) and is then running, while the race has a
-/// matching race file, until everyone has finished. A clock that comes up
-/// already past the start (a value left over while the race loads, a replay
-/// opened midway) never hides anything. Nothing in the race UI is touched
-/// before that, so the loading screen, the pre-race cutscene and their Skip
-/// button are left alone. Once shown again after the finish, it stays shown
-/// for the rest of that race screen.
-pub(crate) static HIDE_PIECES_NOW: AtomicBool = AtomicBool::new(false);
+/// The race has really started: this race screen's clock was seen at the
+/// start (the gates, t near 0, not moving) and then ran on from there, a
+/// little at a time. While a race loads, the game's clock jumps from 0 to the
+/// finish and back to 0 in a fraction of a second; that jump is not a start.
+/// Cleared when the clock is back at the start or the race leaves the screen.
+/// The overlay stays at the gates (hidden) and no UI piece is touched until then.
+pub(crate) static RACE_STARTED: AtomicBool = AtomicBool::new(false);
 /// This race screen's clock was seen at the start (gates closed).
 static GATE_SEEN: AtomicBool = AtomicBool::new(false);
-/// This race screen's hiding is over (finished, or the clock went back).
+/// Pieces may be hidden now: the race has started, it has a matching race
+/// file, and not everyone has finished. Once shown again at the finish (or a
+/// skip), they stay shown until the clock is back at the start.
+pub(crate) static HIDE_PIECES_NOW: AtomicBool = AtomicBool::new(false);
 static HIDE_DONE: AtomicBool = AtomicBool::new(false);
 
 fn update_hide_pieces(in_race: bool, running: bool, t: f32) {
-    if !in_race {
-        GATE_SEEN.store(false, Ordering::Release);
-        HIDE_DONE.store(false, Ordering::Release);
-        HIDE_PIECES_NOW.store(false, Ordering::Release);
-        return;
-    }
-    let was = HIDE_PIECES_NOW.load(Ordering::Acquire);
-    if t < 0.2 && !running {
-        GATE_SEEN.store(true, Ordering::Release);
-    }
     let last_finish = store::CURRENT
         .lock()
         .unwrap()
@@ -1547,18 +1541,90 @@ fn update_hide_pieces(in_race: bool, running: bool, t: f32) {
         .filter(|l| file_matches(l, t))
         .map(|l| l.race.runners.iter().map(|r| r.finish_time).filter(|f| f.is_finite()).fold(0.0f32, f32::max))
         .filter(|f| *f > 0.0);
-    let past_end = last_finish.is_none_or(|f| t >= f + 0.5);
-    if was && (past_end || t < 0.2) {
-        HIDE_DONE.store(true, Ordering::Release);
+    race_gate_step(in_race, running, t, last_finish);
+}
+
+/// One worker tick of the race start / piece hiding logic above.
+fn race_gate_step(in_race: bool, running: bool, t: f32, last_finish: Option<f32>) {
+    let set = |a: &AtomicBool, v: bool| a.store(v, Ordering::Release);
+    if !in_race {
+        set(&GATE_SEEN, false);
+        set(&RACE_STARTED, false);
+        set(&HIDE_DONE, false);
+        set(&HIDE_PIECES_NOW, false);
+        return;
     }
-    let now = !safe_mode()
-        && GATE_SEEN.load(Ordering::Acquire)
-        && !HIDE_DONE.load(Ordering::Acquire)
-        && t >= 0.3
-        && !past_end
-        && (running || was);
+    if t < 0.2 {
+        // at the start: the gates (or the clock reset after the loading jump)
+        if !running {
+            set(&GATE_SEEN, true);
+        }
+        if RACE_STARTED.swap(false, Ordering::AcqRel) {
+            log("race clock back at the start");
+        }
+        set(&HIDE_DONE, false);
+    } else if !RACE_STARTED.load(Ordering::Acquire) && GATE_SEEN.load(Ordering::Acquire) && running && t <= 5.0 {
+        set(&RACE_STARTED, true);
+        log(&format!("race started (t={t:.1})"));
+    }
+    let was = HIDE_PIECES_NOW.load(Ordering::Acquire);
+    let past_end = last_finish.is_none_or(|f| t >= f + 0.5);
+    if was && past_end {
+        set(&HIDE_DONE, true);
+    }
+    let now = !safe_mode() && RACE_STARTED.load(Ordering::Acquire) && !HIDE_DONE.load(Ordering::Acquire) && !past_end;
     if was != now {
-        HIDE_PIECES_NOW.store(now, Ordering::Release);
+        set(&HIDE_PIECES_NOW, now);
         log(&format!("race UI pieces: {} (t={t:.1})", if now { "hiding" } else { "showing again" }));
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    fn now() -> (bool, bool) {
+        (RACE_STARTED.load(Ordering::Acquire), HIDE_PIECES_NOW.load(Ordering::Acquire))
+    }
+
+    /// What G's log showed (2026-12-22): while a race loads the clock reads
+    /// 0, jumps to about the finish time, then back to 0. Then the real race.
+    #[test]
+    fn loading_jump_is_not_a_start() {
+        let f = Some(98.8);
+        race_gate_step(false, false, 0.0, f);
+        race_gate_step(true, false, 0.0, f); // race loading, clock at 0
+        race_gate_step(true, true, 94.6, f); // the jump
+        assert_eq!(now(), (false, false), "jump to the finish must not start the race");
+        race_gate_step(true, false, 0.0, f); // back to 0
+        race_gate_step(false, false, 0.0, f); // first load leaves the screen
+        race_gate_step(true, false, 0.0, f); // second load
+        race_gate_step(true, true, 94.6, f);
+        race_gate_step(true, false, 0.0, f);
+        assert_eq!(now(), (false, false));
+        // gates open: the clock runs from 0
+        race_gate_step(true, true, 0.1, f);
+        race_gate_step(true, true, 0.35, f);
+        assert_eq!(now(), (true, true), "real start hides the pieces");
+        race_gate_step(true, false, 40.0, f); // paused mid-race
+        assert_eq!(now(), (true, true), "a pause keeps them hidden");
+        race_gate_step(true, true, 99.4, f); // everyone finished
+        assert_eq!(now(), (true, false), "shown again at the finish");
+        race_gate_step(true, true, 99.6, f);
+        assert_eq!(now(), (true, false), "and stays shown");
+        race_gate_step(false, false, 0.0, f);
+        assert_eq!(now(), (false, false));
+        // no matching race file: the race starts (overlay) but nothing is hidden
+        race_gate_step(true, false, 0.0, None);
+        race_gate_step(true, true, 0.5, None);
+        assert_eq!(now(), (true, false));
+        race_gate_step(false, false, 0.0, None);
+        // a skip from mid-race jumps to the end: shown again
+        race_gate_step(true, false, 0.0, f);
+        race_gate_step(true, true, 0.5, f);
+        race_gate_step(true, true, 20.0, f);
+        assert_eq!(now(), (true, true));
+        race_gate_step(true, true, 100.0, f);
+        assert_eq!(now(), (true, false));
     }
 }
